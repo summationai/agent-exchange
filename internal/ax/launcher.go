@@ -195,6 +195,7 @@ func launch(ctx context.Context, dir, host string, args []string, spawnToken str
 	s.ClaudeStartup = host == "claude" && spawnToken != "" && claudeNeedsStartup(nativeArgs)
 	s.BindingError = ""
 	s.AgyBinding = ""
+	s.AgyInboxHint = ""
 	s.DeliveryBoundary = os.Getenv("AX_DELIVERY_BOUNDARY")
 	if host == "agy" {
 		s.DeliveryMode = "manual"
@@ -389,6 +390,10 @@ func Hook(dir, file string, in io.Reader, launch ...string) error {
 	if len(launch) > 0 {
 		expected = launch[0]
 	}
+	return runLifecycleHook(dir, file, in, expected, nil)
+}
+
+func runLifecycleHook(dir, file string, in io.Reader, expected string, reply *lifecycleReply) error {
 	var input struct {
 		Session    string `json:"session_id"`
 		Event      string `json:"hook_event_name"`
@@ -490,7 +495,12 @@ func Hook(dir, file string, in io.Reader, launch ...string) error {
 		return e
 	}
 	defer c.close()
-	return c.call("ax.lifecycle", object{"agent_id": s.ID, "secret": s.Secret, "native_session_id": input.Session, "launch_id": s.LaunchID, "permission_mode": input.Permission, "state": state, "state_cause": cause}, nil)
+	params := object{"agent_id": s.ID, "secret": s.Secret, "native_session_id": input.Session, "launch_id": s.LaunchID, "permission_mode": input.Permission, "state": state, "state_cause": cause}
+	if reply == nil {
+		return c.call("ax.lifecycle", params, nil)
+	}
+	params["want_inbox_head"] = true
+	return c.call("ax.lifecycle", params, reply)
 }
 
 func bindingConflict(s Session, actual string) error {

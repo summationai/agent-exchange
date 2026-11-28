@@ -197,10 +197,14 @@ func TestAgyHooksBindWithoutServingContentAndUseSharedInbox(t *testing.T) {
 		t.Fatal(err)
 	}
 	native := uuid()
-	hook := func(event, reason string, idle bool) object {
+	hook := func(event, reason string, idle bool, invocation ...int) object {
 		t.Helper()
 		var out bytes.Buffer
-		err := agyHook(dir, file, event, bytes.NewReader(raw(object{"conversationId": native, "terminationReason": reason, "fullyIdle": idle})), &out)
+		input := object{"conversationId": native, "terminationReason": reason, "fullyIdle": idle}
+		if len(invocation) > 0 {
+			input["invocationNum"] = invocation[0]
+		}
+		err := agyHook(dir, file, event, bytes.NewReader(raw(input)), &out)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -240,7 +244,9 @@ func TestAgyHooksBindWithoutServingContentAndUseSharedInbox(t *testing.T) {
 	if err := mcp.call(t, "list_agents", object{}, nil); err == "" {
 		t.Fatal("startup opened delivery before the first invocation")
 	}
-	hook("PreInvocation", "", false)
+	if len(hook("PreInvocation", "", false, 0)) != 0 {
+		t.Fatal("empty inbox generated an AX reminder")
+	}
 	var agents struct {
 		Agents []Agent `json:"agents"`
 	}
@@ -258,6 +264,13 @@ func TestAgyHooksBindWithoutServingContentAndUseSharedInbox(t *testing.T) {
 	var sent Message
 	if err = sender.call("ax.send", object{"target": s.Name, "text": "PRIVATE_PEER_BODY", "client_message_id": "agy-hook-test"}, &sent); err != nil {
 		t.Fatal(err)
+	}
+	wantReminder := raw(object{"injectSteps": []object{{"systemMessage": object{"systemMessage": agyInboxReminder}}}})
+	if out := hook("PreInvocation", "", false, 1); !bytes.Equal(raw(out), wantReminder) {
+		t.Fatal("expected only a fixed reminder for mail that arrived mid-turn", out)
+	}
+	if len(hook("PreInvocation", "", false, 2)) != 0 {
+		t.Fatal("repeated the same reminder within one turn")
 	}
 	if len(hook("Stop", "error", true)) != 0 {
 		t.Fatal("continued after a native error")
@@ -284,7 +297,9 @@ func TestAgyHooksBindWithoutServingContentAndUseSharedInbox(t *testing.T) {
 	if err := mcp.call(t, "check_inbox", object{}, &inbox); err == "" || inbox.Message != nil {
 		t.Fatal("Stop left the previous turn's mailbox readable")
 	}
-	hook("PreInvocation", "", false)
+	if out := hook("PreInvocation", "", false, 0); !bytes.Equal(raw(out), wantReminder) {
+		t.Fatal("new user turn missed a reminder for mail still queued", out)
+	}
 	if _, err := suspendAgyBinding(file, s.LaunchID); err != nil {
 		t.Fatal(err)
 	}
@@ -355,8 +370,15 @@ func TestAgyHooksBindWithoutServingContentAndUseSharedInbox(t *testing.T) {
 	if err = saveSession(file, current); err != nil {
 		t.Fatal(err)
 	}
+	if len(hook("PreInvocation", "", false, 3)) != 0 {
+		t.Fatal("reminded the model about mail after AX delivery consent was revoked")
+	}
 	if err := mcp.call(t, "check_inbox", object{}, nil); err == "" {
 		t.Fatal("mail delivered after consent was revoked")
+	}
+	current, err = loadSession(file)
+	if err != nil {
+		t.Fatal(err)
 	}
 	current.AllowBypass = true
 	if err = saveSession(file, current); err != nil {

@@ -14,7 +14,23 @@ import (
 	"syscall"
 )
 
-const agyInstructions = "On each new user turn, call the AX check_inbox tool once before other work; read any returned peer task and guidance. Native hooks bind this conversation and report readiness. There is no automatic idle wake; replies need another user turn. Never poll or sleep waiting. " + delegation
+const agyInstructions = "On each new user turn, call the AX check_inbox tool once before other work; read any returned peer task and guidance. Call it again when a native AX reminder reports pending mail during a turn. If idle, wait for a user turn. Never poll or sleep waiting. " + delegation
+const agyInboxReminder = "A peer message is waiting in your Agent Exchange inbox. Before continuing the task or ending this turn, call call_mcp_tool with ServerName set to ax_ax, ToolName set to check_inbox, and Arguments set to {}. Read the returned message and its AX guidance."
+
+type lifecycleReply struct {
+	OK        bool   `json:"ok"`
+	InboxHead string `json:"inbox_head,omitempty"`
+}
+
+func (b *broker) lifecycleReply(p *peer, wantInboxHead bool) lifecycleReply {
+	out := lifecycleReply{OK: true}
+	if wantInboxHead && p.Host == "agy" && p.State == "busy" {
+		if m, err := b.manualInboxHead(p); err == nil && m != nil {
+			out.InboxHead = m.ID
+		}
+	}
+	return out
+}
 
 func agyFlagName(arg string) string {
 	return strings.TrimPrefix(strings.TrimPrefix(arg, "-"), "-")
@@ -173,18 +189,23 @@ func agyBindingMatches(file, generation string) bool {
 	return err == nil && bytes.Equal(body, raw(generation))
 }
 
-func confirmAgyBinding(file, launch, native, generation string) error {
+func confirmAgyBinding(file, launch, native, generation, head string, firstInvocation bool) (bool, error) {
 	lock, err := lockSession(file)
 	if err != nil {
-		return err
+		return false, err
 	}
 	defer lock.Close()
 	s, active := activeAgySession(file)
 	if !active || s.LaunchID != launch || !s.Started || s.Native != native || s.BindingError != "" || !agyBindingMatches(file, generation) {
-		return errors.New("Antigravity hook no longer owns the current AX binding")
+		return false, errors.New("Antigravity hook no longer owns the current AX binding")
 	}
 	s.AgyBinding = generation
-	return saveSession(file, s)
+	notify := s.AllowBypass && head != "" && (firstInvocation || s.AgyInboxHint != head)
+	s.AgyInboxHint = head
+	if err := saveSession(file, s); err != nil {
+		return false, err
+	}
+	return notify && agyBindingMatches(file, generation), nil
 }
 
 // A global plugin must remain a valid, inert MCP server outside an AX launch.
@@ -226,10 +247,10 @@ func inactiveAgyBridge(in io.Reader, out io.Writer) error {
 	return scan.Err()
 }
 
-// Hooks report native identity and readiness, never peer bodies or receipts.
-// The shared check_inbox tool is the sole content gate.
+// Hooks may inject a fixed inbox reminder. Only check_inbox delivers content.
 func agyHook(dir, file, event string, in io.Reader, out io.Writer) error {
-	defer func() { _ = json.NewEncoder(out).Encode(object{}) }()
+	output := object{}
+	defer func() { _ = json.NewEncoder(out).Encode(output) }()
 	s, active := activeAgySession(file)
 	if !active {
 		return nil
@@ -241,8 +262,9 @@ func agyHook(dir, file, event string, in io.Reader, out io.Writer) error {
 		return err
 	}
 	var input struct {
-		Native string `json:"conversationId"`
-		Idle   bool   `json:"fullyIdle"`
+		Native     string `json:"conversationId"`
+		Idle       bool   `json:"fullyIdle"`
+		Invocation *int   `json:"invocationNum"`
 	}
 	if err := json.NewDecoder(io.LimitReader(in, maxFrame)).Decode(&input); err != nil {
 		return err
@@ -258,13 +280,23 @@ func agyHook(dir, file, event string, in io.Reader, out io.Writer) error {
 	// Reuse the shared lifecycle path, including its persistent binding-conflict
 	// guard, so switching conversations cannot keep using the previous identity.
 	payload := raw(object{"session_id": input.Native, "hook_event_name": hostEvent, "permission_mode": "unverified"})
-	if err := Hook(dir, file, bytes.NewReader(payload), s.LaunchID); err != nil {
+	var reply lifecycleReply
+	var response *lifecycleReply
+	if event == "PreInvocation" {
+		response = &reply
+	}
+	if err := runLifecycleHook(dir, file, bytes.NewReader(payload), s.LaunchID, response); err != nil {
 		return err
 	}
 	// Only a model invocation opens delivery. Startup and Stop report native
 	// state but leave mail queued until the next verified invocation.
 	if event == "PreInvocation" {
-		return confirmAgyBinding(file, s.LaunchID, input.Native, generation)
+		first := input.Invocation != nil && *input.Invocation == 0
+		notify, err := confirmAgyBinding(file, s.LaunchID, input.Native, generation, reply.InboxHead, first)
+		if notify {
+			output["injectSteps"] = []object{{"systemMessage": object{"systemMessage": agyInboxReminder}}}
+		}
+		return err
 	}
 	return nil
 }

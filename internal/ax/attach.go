@@ -192,6 +192,23 @@ func attachedSessionOptions(dir, name, native, mode, socket, kind, external stri
 // A manual endpoint receives only when its host gives it a turn. This is a
 // separate operation so list_pending remains a read-only recovery tool.
 func (b *broker) checkInbox(p *peer) (any, error) {
+	m, err := b.manualInboxHead(p)
+	if err != nil {
+		return nil, err
+	}
+	if m == nil {
+		return object{"message": nil}, nil
+	}
+	if err = b.event(m.ID, "content_served", p.epoch); err != nil {
+		return nil, err
+	}
+	m.State = "content_served"
+	return object{"message": *m}, nil
+}
+
+// Check the same FIFO and policy for an inbox reminder and an actual read.
+// Only checkInbox records content delivery.
+func (b *broker) manualInboxHead(p *peer) (*Message, error) {
 	if p.DeliveryMode != "manual" {
 		return nil, errors.New("check_inbox is only for endpoints without automatic wake")
 	}
@@ -199,10 +216,9 @@ func (b *broker) checkInbox(p *peer) (any, error) {
 		return nil, errors.New("AX delivery is blocked by readiness or permission policy")
 	}
 	var id, state string
-	var expires int64
-	err := b.db.QueryRow("SELECT id,state,expires FROM messages WHERE recipient=? AND state IN ('queued','handoff_started','delivery_uncertain') ORDER BY seq LIMIT 1", p.ID).Scan(&id, &state, &expires)
+	err := b.db.QueryRow("SELECT id,state FROM messages WHERE recipient=?2 AND "+fifoBarrierSQL+" ORDER BY seq LIMIT 1", time.Now().UnixMilli(), p.ID).Scan(&id, &state)
 	if errors.Is(err, sql.ErrNoRows) {
-		return object{"message": nil}, nil
+		return nil, nil
 	}
 	if err != nil {
 		return nil, err
@@ -210,15 +226,12 @@ func (b *broker) checkInbox(p *peer) (any, error) {
 	if state != "queued" {
 		return nil, fmt.Errorf("message %s has uncertain delivery; recover it explicitly with get_message before receiving more mail", id)
 	}
-	if expires <= time.Now().UnixMilli() {
-		return nil, errors.New("the oldest message expired; check again on the next user turn")
-	}
 	m, err := b.message(id)
 	if err != nil {
 		return nil, err
 	}
 	if !externalHandoff(p, m) || !b.networkHandoffAllowed(m, p) {
-		return object{"message": nil}, nil
+		return nil, nil
 	}
 	sender, err := b.messagePeer(b.db, m.Sender.ID)
 	if err != nil {
@@ -227,11 +240,7 @@ func (b *broker) checkInbox(p *peer) (any, error) {
 	if !safe(sender) {
 		return nil, errors.New(permissionBlockReason("Sender", sender))
 	}
-	if err = b.event(id, "content_served", p.epoch); err != nil {
-		return nil, err
-	}
-	m.State = "content_served"
-	return object{"message": m}, nil
+	return &m, nil
 }
 
 func sessionInstructions(s Session) string {

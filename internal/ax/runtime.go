@@ -35,6 +35,7 @@ type Session struct {
 	Started          bool            `json:"started"`
 	BindingError     string          `json:"binding_error,omitempty"`
 	AgyBinding       string          `json:"agy_binding,omitempty"`
+	AgyInboxHint     string          `json:"agy_inbox_hint,omitempty"`
 	AllowBypass      bool            `json:"allow_bypass"`
 	CodexRemote      string          `json:"codex_remote,omitempty"`
 	AdapterSocket    string          `json:"adapter_socket,omitempty"`

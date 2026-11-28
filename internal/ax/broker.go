@@ -441,6 +441,7 @@ func (b *broker) request(c *serverConn, method string, params json.RawMessage) (
 		AfterSeq        json.RawMessage       `json:"after_seq"`
 		Mesh            string                `json:"mesh"`
 		LifecycleEvents bool                  `json:"lifecycle_events"`
+		WantInboxHead   bool                  `json:"want_inbox_head"`
 		Capabilities    *deliveryCapabilities `json:"delivery_capabilities"`
 	}
 	if e := json.Unmarshal(params, &a); e != nil {
@@ -632,7 +633,7 @@ func (b *broker) request(c *serverConn, method string, params json.RawMessage) (
 			p.cause = reportedCause(a.State, a.Cause)
 		}
 		if p.Agent == before {
-			return object{"ok": true}, nil
+			return b.lifecycleReply(p, a.WantInboxHead), nil
 		}
 		if err := b.save(p); err != nil {
 			p.Agent, p.cause = before, beforeCause
@@ -644,7 +645,7 @@ func (b *broker) request(c *serverConn, method string, params json.RawMessage) (
 				p.conn.Close()
 			}
 		}
-		return object{"ok": true}, nil
+		return b.lifecycleReply(p, a.WantInboxHead), nil
 	}
 	// Local administration is available only on unbound connections, never via MCP.
 	if c.agent == "" && method == "ax.inbox" {

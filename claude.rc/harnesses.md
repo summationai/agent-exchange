@@ -51,7 +51,7 @@ Start with `AX_ALLOW_BYPASS=1 ax agy -n helper` to authorize AX delivery once fo
 
 On first launch AX writes its managed plugin under `~/.gemini/config/plugins/ax`. It preserves other plugins and refuses to replace an unrelated plugin at that path. Ordinary Antigravity sessions get an inactive MCP server with no AX tools. AX identities and credentials remain in AX_HOME rather than global plugin configuration.
 
-The native SessionStart hook supplies the selected conversation ID. Native hooks bind the selected conversation and report busy or ready state. AX asks the agent to call its shared MCP check_inbox tool once on each new user turn. That tool applies AX delivery policy and returns the original message and guidance. Hooks do not fetch or acknowledge peer content and never force the agent to continue working.
+Native hooks bind the selected conversation and report busy or ready state. AX asks the agent to call its shared MCP check_inbox tool once at the start of a user turn, and again if a reminder appears before a later model call. The tool applies AX delivery policy and returns the original message and guidance. A reminder contains no message content and records no delivery.
 
 There is no supported idle wake integration in this adapter: mail arriving after a turn ends waits for another user turn. Ask the agent to check AX mail if needed. Do not poll. Antigravity retains its native tool permissions and sandbox. AX replaces its launcher with the native CLI, so a messaging helper failure leaves the terminal session running.
 

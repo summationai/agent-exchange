@@ -31,6 +31,29 @@ func pairedNetworkBrokers(t *testing.T) (*broker, *broker) {
 	return a, b
 }
 
+func TestNetworkSyncSkipsUnsupportedHarness(t *testing.T) {
+	a, b := pairedNetworkBrokers(t)
+	_, sender, _ := endpoint(t, a, "web", testMesh)
+	api, _, _ := endpoint(t, b, "api", testMesh)
+	agents := []networkAgent{
+		{ID: "agt_future", Name: "future", Host: "new-harness", State: "ready"},
+		{ID: api.ID, Name: api.Name, Host: api.Host, State: "ready"},
+	}
+	request(t, a, &serverConn{}, "ax.network.sync", object{"alias": "buildbox", "agents": agents})
+	outgoing := request(t, a, sender, "ax.send", object{
+		"target": "api@buildbox", "text": "test delivery", "client_message_id": "mixed-roster",
+	}).(Message)
+	envelope, err := a.networkOutbox("buildbox")
+	if err != nil || envelope == nil || envelope.ID != outgoing.ID || envelope.Recipient != api.ID {
+		t.Fatalf("mixed roster blocked outgoing mail: %+v, %v", envelope, err)
+	}
+	if _, err := a.request(sender, "ax.send", raw(object{
+		"target": "future@buildbox", "text": "test delivery", "client_message_id": "unknown-target",
+	})); err == nil {
+		t.Fatal("unsupported harness was imported")
+	}
+}
+
 func TestNetworkMailboxRoundTripAndLostAcceptance(t *testing.T) {
 	a, b := pairedNetworkBrokers(t)
 	web, wa, _ := endpoint(t, a, "web", testMesh)

@@ -12,6 +12,7 @@ import (
 )
 
 var errNetworkCacheFull = errors.New("remote identity cache is full; local endpoint slots are reserved")
+var errUnsupportedRemoteHarness = errors.New("unsupported remote agent harness")
 
 // These are private broker operations for the network adapter, never TCP RPCs
 // or model tools. The A2A binding will translate its authenticated requests here.
@@ -84,8 +85,11 @@ func (b *broker) networkAllowedRoutes() map[string]string {
 }
 
 func (b *broker) networkProxy(alias string, paired networkPeer, id, name, host string) (*peer, error) {
-	if !validID.MatchString(id) || !validName.MatchString(name) || harnesses[host].nativeID == nil {
+	if !validID.MatchString(id) || !validName.MatchString(name) {
 		return nil, errors.New("invalid remote agent identity")
+	}
+	if harnesses[host].nativeID == nil {
+		return nil, errUnsupportedRemoteHarness
 	}
 	fingerprint := networkFingerprint(paired.Card)
 	localID := "net_" + digest(fingerprint + ":" + id)[:40]
@@ -350,11 +354,16 @@ func (b *broker) networkRequest(method string, params json.RawMessage) (any, err
 		if len(a.Agents) > networkDiscoveryLimit {
 			return nil, errors.New("too many remote agents")
 		}
-		skipped := 0
+		cacheFull, unsupported := 0, 0
 		for _, agent := range a.Agents {
 			p, err := b.networkProxy(a.Alias, paired, agent.ID, agent.Name, agent.Host)
 			if errors.Is(err, errNetworkCacheFull) {
-				skipped++
+				cacheFull++
+				continue
+			}
+			// A newer peer may advertise a harness this broker cannot route.
+			if errors.Is(err, errUnsupportedRemoteHarness) {
+				unsupported++
 				continue
 			}
 			if err != nil {
@@ -365,7 +374,10 @@ func (b *broker) networkRequest(method string, params json.RawMessage) (any, err
 				return nil, err
 			}
 		}
-		return object{"ok": true, "synced": len(a.Agents) - skipped, "skipped_cache_full": skipped}, nil
+		return object{
+			"ok": true, "synced": len(a.Agents) - cacheFull - unsupported,
+			"skipped_cache_full": cacheFull, "skipped_unsupported_harness": unsupported,
+		}, nil
 	default:
 		return nil, fmt.Errorf("unsupported private network operation %q", method)
 	}

@@ -564,6 +564,11 @@ func (b *bridge) bindingLocked(meta json.RawMessage) (object, error) {
 		return nil, errors.New(s.BindingError)
 	}
 	if s.Host != "codex" {
+		if s.Host == "agy" {
+			if err := validateAgyCaller(meta, s); err != nil {
+				return nil, err
+			}
+		}
 		if !s.Started || !nativeID(s.Host, s.Native) {
 			return nil, fmt.Errorf("%s session is still starting; retry shortly", s.Host)
 		}

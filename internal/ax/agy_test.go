@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net"
 	"os"
@@ -237,6 +238,10 @@ func TestAgyHooksBindWithoutServingContentAndUseSharedInbox(t *testing.T) {
 		t.Fatal("AX guidance missing from the active MCP session")
 	}
 	mcp.rpc(t, "tools/list", object{})
+	caller := func(conversation, root string) object {
+		return object{"antigravity.google/conversation_id": conversation, "antigravity.google/root_conversation_id": root}
+	}
+	mcp.toolMeta = caller(native, native)
 	if err := mcp.call(t, "list_agents", object{}, nil); err == "" {
 		t.Fatal("startup opened delivery before the first invocation")
 	}
@@ -297,7 +302,7 @@ func TestAgyHooksBindWithoutServingContentAndUseSharedInbox(t *testing.T) {
 		t.Fatal(err)
 	}
 	var blockedOutput bytes.Buffer
-	err = agyHook(dir, file, "PreInvocation", bytes.NewReader(raw(object{"conversationId": uuid()})), &blockedOutput)
+	err = agyHook(dir, file, "PreInvocation", bytes.NewReader(raw(object{"conversationId": native})), &blockedOutput)
 	lock.Close()
 	if err == nil || !strings.Contains(err.Error(), "AX session state is busy") {
 		t.Fatal("expected the hook to time out on the session lock", err)
@@ -366,16 +371,34 @@ func TestAgyHooksBindWithoutServingContentAndUseSharedInbox(t *testing.T) {
 		t.Fatal("held mail did not recover", err, inbox)
 	}
 
-	var out bytes.Buffer
-	if err = agyHook(dir, file, "PreInvocation", bytes.NewReader(raw(object{"conversationId": uuid()})), &out); err == nil {
-		t.Fatal("rebound to another native conversation")
+	if err = sender.call("ax.send", object{"target": s.Name, "text": "ROOT_ONLY", "client_message_id": "root-only"}, nil); err != nil {
+		t.Fatal(err)
 	}
-	saved, _ = loadSession(file)
-	if saved.BindingError == "" || saved.Native != native {
-		t.Fatal("conversation switch left previous identity usable")
+	foreign := uuid()
+	for _, event := range []string{"SessionStart", "PreInvocation", "Stop"} {
+		var out bytes.Buffer
+		if err = agyHook(dir, file, event, bytes.NewReader(raw(object{"conversationId": foreign, "fullyIdle": true})), &out); !errors.Is(err, errForeignAgyHook) {
+			t.Fatal("foreign hook was not ignored", err)
+		}
 	}
-	if err := mcp.call(t, "list_agents", object{}, nil); err == "" {
-		t.Fatal("MCP tools remained usable after binding conflict")
+	if detail := mcp.call(t, "check_inbox", object{}, nil); detail == "" {
+		t.Fatal("foreign hook left a previous invocation's binding open")
+	}
+	hook("PreInvocation", "", false)
+	for _, meta := range []object{nil, caller(foreign, native), caller(foreign, foreign), caller(native, foreign)} {
+		mcp.toolMeta = meta
+		inbox.Message = nil
+		if detail := mcp.call(t, "check_inbox", object{}, &inbox); detail == "" || inbox.Message != nil {
+			t.Fatal("non-owner or unverifiable MCP call read root mail", meta)
+		}
+	}
+	mcp.toolMeta = caller(native, native)
+	saved, err = loadSession(file)
+	if err != nil || !saved.Started || saved.BindingError != "" || saved.Native != native {
+		t.Fatal("foreign hooks changed the root binding", err)
+	}
+	if detail := mcp.call(t, "check_inbox", object{}, &inbox); detail != "" || inbox.Message == nil || inbox.Message.Text != "ROOT_ONLY" {
+		t.Fatal("root could not read its mail after foreign hooks", detail)
 	}
 }
 
@@ -559,12 +582,15 @@ func TestAgyResumeBindsOnFirstInvocation(t *testing.T) {
 		if err = saveSession(file, s); err != nil {
 			t.Fatal(err)
 		}
-		if err = agyHook(dir, file, event, bytes.NewReader(raw(object{"conversationId": uuid()})), &out); err == nil {
-			t.Fatal("relaunch transferred mailbox to another conversation", event)
+		if err = agyHook(dir, file, event, bytes.NewReader(raw(object{"conversationId": uuid()})), &out); !errors.Is(err, errForeignAgyHook) {
+			t.Fatal("foreign hook was not ignored during startup", event, err)
 		}
 		saved, err = loadSession(file)
-		if err != nil || saved.Native != s.Native || saved.BindingError == "" || saved.Started {
-			t.Fatal("relaunch conflict did not preserve binding", saved, err)
+		if err != nil || saved.Native != s.Native || saved.BindingError != "" || saved.Started {
+			t.Fatal("foreign hook changed the resumed binding", saved, err)
+		}
+		if err = agyHook(dir, file, "PreInvocation", bytes.NewReader(raw(object{"conversationId": s.Native})), &out); err != nil {
+			t.Fatal("saved conversation could not resume after the foreign hook", err)
 		}
 	}
 }

@@ -57,4 +57,6 @@ There is no supported idle wake integration in this adapter: mail arriving after
 
 Remote-agent mode, the multi-session ACP server, automatic pane spawning, and custom Antigravity data roots are unsupported. If the plugin was disabled, enable AX in Antigravity's plugin manager and reload its MCP servers. A different conversation needs a different AX name.
 
+AX needs Antigravity CLI 1.4.4 or later to check the calling conversation on each tool request. Only the named root conversation can use its mailbox. A subagent hook can pause delivery until the next root invocation verifies the binding again. The AX name stays bound to the root conversation.
+
 This integration requires a broker built with Antigravity support. Installing a new CLI alone does not update an older running broker. See the [update procedure](../AGENTS.md#updating-running-sessions).

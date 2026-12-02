@@ -419,6 +419,11 @@ func Hook(dir, file string, in io.Reader, launch ...string) error {
 	if s.BindingError != "" {
 		return errors.New(s.BindingError)
 	}
+	// Native subagents share the Antigravity process. Check the saved owner
+	// under the session lock even before the resumed conversation starts.
+	if s.Host == "agy" && s.Native != "" && input.Session != s.Native {
+		return errForeignAgyHook
+	}
 	bind := input.Event == "SessionStart" || s.Host == "agy" && input.Event == "AgyBusy"
 	if bind && (s.Native == "" || (!s.Started && s.LaunchID != "" && s.Host != "agy")) {
 		if s.Native != input.Session {
@@ -666,7 +671,7 @@ Ask either agent to message another by name.
 				_, _ = reportCPU(dir, time.Now(), cpu)
 			}
 		}()
-		if err := agyHook(dir, agyFile, args[1], os.Stdin, os.Stdout); err != nil {
+		if err := agyHook(dir, agyFile, args[1], os.Stdin, os.Stdout); err != nil && !errors.Is(err, errForeignAgyHook) {
 			fmt.Fprintln(os.Stderr, "AX Antigravity hook:", err)
 		}
 		return nil

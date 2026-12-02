@@ -16,6 +16,8 @@ import (
 
 const agyInstructions = "On each new user turn, call the AX check_inbox tool once before other work; read any returned peer task and guidance. Native hooks bind this conversation and report readiness. There is no automatic idle wake; replies need another user turn. Never poll or sleep waiting. " + delegation
 
+var errForeignAgyHook = errors.New("Antigravity hook belongs to a different conversation")
+
 func agyFlagName(arg string) string {
 	return strings.TrimPrefix(strings.TrimPrefix(arg, "-"), "-")
 }
@@ -234,8 +236,8 @@ func agyHook(dir, file, event string, in io.Reader, out io.Writer) error {
 	if !active {
 		return nil
 	}
-	// Revoke the previous turn's evidence before reading potentially malformed
-	// input. A failed or timed-out hook must not leave old mail readable.
+	// Revoke before reading input so a stalled or malformed hook leaves no
+	// access from the previous invocation.
 	generation, err := suspendAgyBinding(file, s.LaunchID)
 	if err != nil {
 		return err
@@ -265,6 +267,23 @@ func agyHook(dir, file, event string, in io.Reader, out io.Writer) error {
 	// state but leave mail queued until the next verified invocation.
 	if event == "PreInvocation" {
 		return confirmAgyBinding(file, s.LaunchID, input.Native, generation)
+	}
+	return nil
+}
+
+func validateAgyCaller(meta json.RawMessage, s Session) error {
+	var caller struct {
+		Conversation string `json:"antigravity.google/conversation_id"`
+		Root         string `json:"antigravity.google/root_conversation_id"`
+	}
+	if err := json.Unmarshal(meta, &caller); err != nil || !validNative(caller.Conversation) || !validNative(caller.Root) {
+		return errors.New("Antigravity did not provide the MCP caller's conversation identity; AX needs Antigravity CLI 1.4.4 or later")
+	}
+	if caller.Conversation != caller.Root {
+		return errors.New("AX tools belong to the named Antigravity conversation; native subagents cannot use its mailbox")
+	}
+	if s.Native != "" && caller.Conversation != s.Native {
+		return bindingConflict(s, caller.Conversation)
 	}
 	return nil
 }

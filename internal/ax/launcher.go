@@ -194,7 +194,6 @@ func launch(ctx context.Context, dir, host string, args []string, spawnToken str
 	s.Started = false // This launch must receive its own native SessionStart.
 	s.ClaudeStartup = host == "claude" && spawnToken != "" && claudeNeedsStartup(nativeArgs)
 	s.BindingError = ""
-	s.AgyBinding = ""
 	s.DeliveryBoundary = os.Getenv("AX_DELIVERY_BOUNDARY")
 	if host == "agy" {
 		s.DeliveryMode = "manual"
@@ -419,10 +418,10 @@ func Hook(dir, file string, in io.Reader, launch ...string) error {
 	if s.BindingError != "" {
 		return errors.New(s.BindingError)
 	}
-	// Native subagents share the Antigravity process. Check the saved owner
-	// under the session lock even before the resumed conversation starts.
-	if s.Host == "agy" && s.Native != "" && input.Session != s.Native {
-		return errForeignAgyHook
+	// Antigravity's hooks only report state for the identified root.
+	// Only the root's MCP call can establish a new binding.
+	if s.Host == "agy" && input.Session != s.Native {
+		return nil
 	}
 	bind := input.Event == "SessionStart" || s.Host == "agy" && input.Event == "AgyBusy"
 	if bind && (s.Native == "" || (!s.Started && s.LaunchID != "" && s.Host != "agy")) {
@@ -549,13 +548,11 @@ Ask either agent to message another by name.
 		defer cancel()
 		return runSpawn(ctx, args[1], args[2], args[3])
 	}
-	var agy Session
 	var agyFile string
 	inactiveAgy := false
 	if args[0] == "agy-hook" || args[0] == "agy-bridge" {
 		agyFile = os.Getenv("AX_SESSION_FILE")
-		var active bool
-		agy, active = activeAgySession(agyFile)
+		_, active := activeAgySession(agyFile)
 		inactiveAgy = !active
 		if args[0] == "agy-hook" && inactiveAgy {
 			fmt.Fprintln(os.Stdout, "{}")
@@ -660,9 +657,6 @@ Ask either agent to message another by name.
 			return errors.New("usage: ax agy-hook EVENT")
 		}
 		if err := resourcePause(dir, time.Now()); err != nil {
-			if _, err := suspendAgyBinding(agyFile, agy.LaunchID); err != nil {
-				fmt.Fprintln(os.Stderr, "AX Antigravity binding:", err)
-			}
 			fmt.Fprintln(os.Stdout, "{}")
 			return nil
 		}
@@ -671,7 +665,7 @@ Ask either agent to message another by name.
 				_, _ = reportCPU(dir, time.Now(), cpu)
 			}
 		}()
-		if err := agyHook(dir, agyFile, args[1], os.Stdin, os.Stdout); err != nil && !errors.Is(err, errForeignAgyHook) {
+		if err := agyHook(dir, agyFile, args[1], os.Stdin, os.Stdout); err != nil {
 			fmt.Fprintln(os.Stderr, "AX Antigravity hook:", err)
 		}
 		return nil

@@ -563,23 +563,26 @@ func (b *bridge) bindingLocked(meta json.RawMessage) (object, error) {
 	if s.BindingError != "" {
 		return nil, errors.New(s.BindingError)
 	}
-	if s.Host != "codex" {
-		if s.Host == "agy" {
-			if err := validateAgyCaller(meta, s); err != nil {
+	if s.Host == "agy" {
+		native, err := agyCaller(meta, s)
+		if err != nil {
+			return nil, err
+		}
+		if !s.AllowBypass {
+			return nil, errors.New("Antigravity needs saved AX delivery consent; relaunch once with AX_ALLOW_BYPASS=1")
+		}
+		if !s.Started || s.Native == "" {
+			s.Native, s.Started = native, true
+			if err := saveSession(b.file, s); err != nil {
 				return nil, err
 			}
+			b.session = s
 		}
+		return object{"native_session_id": native, "permission_mode": "unverified", "state": "busy"}, nil
+	}
+	if s.Host != "codex" {
 		if !s.Started || !nativeID(s.Host, s.Native) {
 			return nil, fmt.Errorf("%s session is still starting; retry shortly", s.Host)
-		}
-		if s.Host == "agy" {
-			if !agyBindingMatches(b.file, s.AgyBinding) {
-				return nil, errors.New("Antigravity has not confirmed the current AX conversation binding")
-			}
-			if !s.AllowBypass {
-				return nil, errors.New("Antigravity needs saved AX delivery consent; relaunch once with AX_ALLOW_BYPASS=1")
-			}
-			return object{"native_session_id": s.Native, "permission_mode": "unverified", "state": "busy"}, nil
 		}
 		return nil, nil
 	}

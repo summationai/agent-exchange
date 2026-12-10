@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"net"
 	"os"
@@ -215,8 +214,8 @@ func TestAgyHooksBindWithoutServingContentAndUseSharedInbox(t *testing.T) {
 		t.Fatal("startup hook modified the native conversation")
 	}
 	saved, _ := loadSession(file)
-	if saved.Native != native || !saved.Started {
-		t.Fatal("native-selected conversation was not bound")
+	if saved.Native != "" || saved.Started {
+		t.Fatal("startup hook established a binding without MCP caller identity")
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	host, child := net.Pipe()
@@ -241,11 +240,16 @@ func TestAgyHooksBindWithoutServingContentAndUseSharedInbox(t *testing.T) {
 	caller := func(conversation, root string) object {
 		return object{"antigravity.google/conversation_id": conversation, "antigravity.google/root_conversation_id": root}
 	}
-	mcp.toolMeta = caller(native, native)
+	// A child can make the first hook and tool calls on a fresh launch.
+	// Neither can claim the new AX name before the root calls MCP.
+	mcp.toolMeta = caller(uuid(), native)
 	if err := mcp.call(t, "list_agents", object{}, nil); err == "" {
-		t.Fatal("startup opened delivery before the first invocation")
+		t.Fatal("child claimed the unbound AX name")
 	}
-	hook("PreInvocation", "", false)
+	if current := mustSession(t, file); current.Native != "" || current.Started {
+		t.Fatal("unverified caller changed the initial binding")
+	}
+	mcp.toolMeta = caller(native, native)
 	var agents struct {
 		Agents []Agent `json:"agents"`
 	}
@@ -286,17 +290,6 @@ func TestAgyHooksBindWithoutServingContentAndUseSharedInbox(t *testing.T) {
 	var inbox struct {
 		Message *Message `json:"message"`
 	}
-	if err := mcp.call(t, "check_inbox", object{}, &inbox); err == "" || inbox.Message != nil {
-		t.Fatal("Stop left the previous turn's mailbox readable")
-	}
-	hook("PreInvocation", "", false)
-	if _, err := suspendAgyBinding(file, s.LaunchID); err != nil {
-		t.Fatal(err)
-	}
-	if err := mcp.call(t, "check_inbox", object{}, &inbox); err == "" || inbox.Message != nil {
-		t.Fatal("skipped hook left the previous content binding usable")
-	}
-	hook("PreInvocation", "", false)
 	lock, err := lockSession(file)
 	if err != nil {
 		t.Fatal(err)
@@ -307,30 +300,17 @@ func TestAgyHooksBindWithoutServingContentAndUseSharedInbox(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "AX session state is busy") {
 		t.Fatal("expected the hook to time out on the session lock", err)
 	}
-	current, err := loadSession(file)
-	if err != nil || !current.Started || current.Native != native {
-		t.Fatal("test did not leave the previous saved binding in place", err)
-	}
-	if err := mcp.call(t, "check_inbox", object{}, &inbox); err == "" || inbox.Message != nil {
-		t.Fatal("lock timeout left the previous mailbox readable")
-	}
-	if err = owner.call("ax.inspect_message", object{"message_id": sent.ID}, &status); err != nil || status.Message.State != "queued" {
-		t.Fatal("failed hook consumed queued mail", status.Message.State, err)
-	}
-	hook("PreInvocation", "", false)
 	for _, input := range []string{"{", "{}", `{"conversationId":false}`} {
 		var output bytes.Buffer
 		if err := agyHook(dir, file, "PreInvocation", bytes.NewBufferString(input), &output); err == nil {
 			t.Fatal("accepted malformed native identity", input)
 		}
-		if err := mcp.call(t, "check_inbox", object{}, &inbox); err == "" || inbox.Message != nil {
-			t.Fatal("failed hook left the previous mailbox readable")
-		}
-		if len(hook("Stop", "error", true)) != 0 {
-			t.Fatal("Stop injected work after a failed native hook")
-		}
-		hook("PreInvocation", "", false)
 	}
+	if err = owner.call("ax.inspect_message", object{"message_id": sent.ID}, &status); err != nil || status.Message.State != "queued" {
+		t.Fatal("failed hook consumed queued mail", status.Message.State, err)
+	}
+	// The owner can receive on its first MCP call even when every hook for
+	// that invocation failed. Its own call provides the identity evidence.
 	if err := mcp.call(t, "check_inbox", object{}, &inbox); err != "" {
 		t.Fatal(err)
 	}
@@ -352,7 +332,7 @@ func TestAgyHooksBindWithoutServingContentAndUseSharedInbox(t *testing.T) {
 	if err = sender.call("ax.send", object{"target": s.Name, "text": "HELD_BODY", "client_message_id": "agy-consent-hold"}, nil); err != nil {
 		t.Fatal(err)
 	}
-	current, err = loadSession(file)
+	current, err := loadSession(file)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -377,14 +357,10 @@ func TestAgyHooksBindWithoutServingContentAndUseSharedInbox(t *testing.T) {
 	foreign := uuid()
 	for _, event := range []string{"SessionStart", "PreInvocation", "Stop"} {
 		var out bytes.Buffer
-		if err = agyHook(dir, file, event, bytes.NewReader(raw(object{"conversationId": foreign, "fullyIdle": true})), &out); !errors.Is(err, errForeignAgyHook) {
+		if err = agyHook(dir, file, event, bytes.NewReader(raw(object{"conversationId": foreign, "fullyIdle": true})), &out); err != nil {
 			t.Fatal("foreign hook was not ignored", err)
 		}
 	}
-	if detail := mcp.call(t, "check_inbox", object{}, nil); detail == "" {
-		t.Fatal("foreign hook left a previous invocation's binding open")
-	}
-	hook("PreInvocation", "", false)
 	for _, meta := range []object{nil, caller(foreign, native), caller(foreign, foreign), caller(native, foreign)} {
 		mcp.toolMeta = meta
 		inbox.Message = nil
@@ -582,7 +558,7 @@ func TestAgyResumeBindsOnFirstInvocation(t *testing.T) {
 		if err = saveSession(file, s); err != nil {
 			t.Fatal(err)
 		}
-		if err = agyHook(dir, file, event, bytes.NewReader(raw(object{"conversationId": uuid()})), &out); !errors.Is(err, errForeignAgyHook) {
+		if err = agyHook(dir, file, event, bytes.NewReader(raw(object{"conversationId": uuid()})), &out); err != nil {
 			t.Fatal("foreign hook was not ignored during startup", event, err)
 		}
 		saved, err = loadSession(file)

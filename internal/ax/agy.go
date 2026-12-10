@@ -11,12 +11,9 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
-	"syscall"
 )
 
-const agyInstructions = "On each new user turn, call the AX check_inbox tool once before other work; read any returned peer task and guidance. Native hooks bind this conversation and report readiness. There is no automatic idle wake; replies need another user turn. Never poll or sleep waiting. " + delegation
-
-var errForeignAgyHook = errors.New("Antigravity hook belongs to a different conversation")
+const agyInstructions = "On each new user turn, call the AX check_inbox tool once before other work; read any returned peer task and guidance. The first AX tool call from this root conversation connects it. There is no automatic idle wake; replies need another user turn. Never poll or sleep waiting. " + delegation
 
 func agyFlagName(arg string) string {
 	return strings.TrimPrefix(strings.TrimPrefix(arg, "-"), "-")
@@ -149,46 +146,6 @@ func activeAgySession(file string) (Session, bool) {
 	return s, err == nil && s.Host == "agy" && s.LaunchID != "" && s.LaunchID == os.Getenv("AX_LAUNCH_ID") && os.Getenv("AX_AGY_PID") == strconv.Itoa(os.Getppid())
 }
 
-// Publish revocation before attempting the session lock. Each hook approves
-// only its own generation, so it cannot clear a newer hook's revocation.
-func suspendAgyBinding(file, launch string) (string, error) {
-	generation := launch + "." + randomID("")
-	path := file + ".agy-binding"
-	if err := savePrivateJSON(path, generation); err != nil {
-		// A missing marker also denies access if replacing it fails.
-		_ = os.Remove(path)
-		return "", err
-	}
-	return generation, nil
-}
-
-func agyBindingMatches(file, generation string) bool {
-	if generation == "" {
-		return false
-	}
-	f, err := privateFile(file+".agy-binding", syscall.O_RDONLY|syscall.O_NONBLOCK)
-	if err != nil {
-		return false
-	}
-	defer f.Close()
-	body, err := io.ReadAll(io.LimitReader(f, 256))
-	return err == nil && bytes.Equal(body, raw(generation))
-}
-
-func confirmAgyBinding(file, launch, native, generation string) error {
-	lock, err := lockSession(file)
-	if err != nil {
-		return err
-	}
-	defer lock.Close()
-	s, active := activeAgySession(file)
-	if !active || s.LaunchID != launch || !s.Started || s.Native != native || s.BindingError != "" || !agyBindingMatches(file, generation) {
-		return errors.New("Antigravity hook no longer owns the current AX binding")
-	}
-	s.AgyBinding = generation
-	return saveSession(file, s)
-}
-
 // A global plugin must remain a valid, inert MCP server outside an AX launch.
 // Reuse Main's cancellable input pipe; no broker or reconnect loop is started.
 func inactiveAgyBridge(in io.Reader, out io.Writer) error {
@@ -228,19 +185,13 @@ func inactiveAgyBridge(in io.Reader, out io.Writer) error {
 	return scan.Err()
 }
 
-// Hooks report native identity and readiness, never peer bodies or receipts.
+// Hooks report the known root's readiness without reading mail.
 // The shared check_inbox tool is the sole content gate.
 func agyHook(dir, file, event string, in io.Reader, out io.Writer) error {
 	defer func() { _ = json.NewEncoder(out).Encode(object{}) }()
 	s, active := activeAgySession(file)
 	if !active {
 		return nil
-	}
-	// Revoke before reading input so a stalled or malformed hook leaves no
-	// access from the previous invocation.
-	generation, err := suspendAgyBinding(file, s.LaunchID)
-	if err != nil {
-		return err
 	}
 	var input struct {
 		Native string `json:"conversationId"`
@@ -252,38 +203,36 @@ func agyHook(dir, file, event string, in io.Reader, out io.Writer) error {
 	if event != "SessionStart" && event != "PreInvocation" && event != "Stop" {
 		return errors.New("unsupported Antigravity hook")
 	}
+	if !validNative(input.Native) {
+		return errors.New("invalid native session ID in Antigravity lifecycle hook")
+	}
+	if input.Native != s.Native {
+		return nil
+	}
 	hostEvent := "AgyBusy"
 	if event == "SessionStart" || event == "Stop" && input.Idle {
 		hostEvent = "SessionStart"
 	}
 
-	// Reuse the shared lifecycle path, including its persistent binding-conflict
-	// guard, so switching conversations cannot keep using the previous identity.
+	// Hook payloads do not identify subagents. Only an already identified
+	// root can update readiness, and tool access is checked separately.
 	payload := raw(object{"session_id": input.Native, "hook_event_name": hostEvent, "permission_mode": "unverified"})
-	if err := Hook(dir, file, bytes.NewReader(payload), s.LaunchID); err != nil {
-		return err
-	}
-	// Only a model invocation opens delivery. Startup and Stop report native
-	// state but leave mail queued until the next verified invocation.
-	if event == "PreInvocation" {
-		return confirmAgyBinding(file, s.LaunchID, input.Native, generation)
-	}
-	return nil
+	return Hook(dir, file, bytes.NewReader(payload), s.LaunchID)
 }
 
-func validateAgyCaller(meta json.RawMessage, s Session) error {
+func agyCaller(meta json.RawMessage, s Session) (string, error) {
 	var caller struct {
 		Conversation string `json:"antigravity.google/conversation_id"`
 		Root         string `json:"antigravity.google/root_conversation_id"`
 	}
 	if err := json.Unmarshal(meta, &caller); err != nil || !validNative(caller.Conversation) || !validNative(caller.Root) {
-		return errors.New("Antigravity did not provide the MCP caller's conversation identity; AX needs Antigravity CLI 1.4.4 or later")
+		return "", errors.New("Antigravity did not provide the MCP caller's conversation identity; AX needs Antigravity CLI 1.4.4 or later")
 	}
 	if caller.Conversation != caller.Root {
-		return errors.New("AX tools belong to the named Antigravity conversation; native subagents cannot use its mailbox")
+		return "", errors.New("AX tools belong to the named Antigravity conversation; native subagents cannot use its mailbox")
 	}
 	if s.Native != "" && caller.Conversation != s.Native {
-		return bindingConflict(s, caller.Conversation)
+		return "", bindingConflict(s, caller.Conversation)
 	}
-	return nil
+	return caller.Conversation, nil
 }

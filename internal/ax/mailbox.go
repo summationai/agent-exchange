@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"os"
 	"regexp"
+	"slices"
+	"strings"
 	"time"
 )
 
@@ -51,15 +53,19 @@ type sendReceipt struct {
 // in it, so stored agents, message senders and the change-hint snapshot cannot
 // carry backlog or clocks.
 type AgentStatus struct {
-	Queued       int    `json:"queued_count"`
-	Pending      int    `json:"unacknowledged_count"`
-	Overdue      int    `json:"overdue_count,omitempty"`
-	HeadID       string `json:"head_message_id,omitempty"`
-	HeadState    string `json:"head_state,omitempty"`
-	HeadAge      *int64 `json:"head_age_seconds,omitempty"`
-	LastSeen     int64  `json:"last_seen_at_ms,omitempty"`
-	StateChanged int64  `json:"state_changed_at_ms,omitempty"`
-	Reason       string `json:"reason,omitempty"`
+	Queued        int    `json:"queued_count"`
+	Pending       int    `json:"unacknowledged_count"`
+	Overdue       int    `json:"overdue_count,omitempty"`
+	HeadID        string `json:"head_message_id,omitempty"`
+	HeadState     string `json:"head_state,omitempty"`
+	HeadAge       *int64 `json:"head_age_seconds,omitempty"`
+	FIFOHeadID    string `json:"fifo_head_message_id,omitempty"`
+	FIFOHeadState string `json:"fifo_head_state,omitempty"`
+	RecentFetch   int64  `json:"recent_fetch_at_ms,omitempty"`
+	RecentAck     int64  `json:"recent_ack_at_ms,omitempty"`
+	LastSeen      int64  `json:"last_seen_at_ms,omitempty"`
+	StateChanged  int64  `json:"state_changed_at_ms,omitempty"`
+	Reason        string `json:"reason,omitempty"`
 }
 
 // What ax.list and ax.inspect return, as one flat JSON object. Remote peers and
@@ -272,8 +278,11 @@ func (b *broker) sendResult(q interface{ QueryRow(string, ...any) *sql.Row }, m 
 	return m, nil
 }
 
-func (b *broker) discovery() []discoveredAgent {
-	agents := b.list()
+func (b *broker) discovery(prefix string) []discoveredAgent {
+	agents := slices.DeleteFunc(b.list(), func(a Agent) bool { return !strings.HasPrefix(a.Name, prefix) })
+	if len(agents) == 0 {
+		return []discoveredAgent{}
+	}
 	out := make([]discoveredAgent, len(agents))
 	for i, a := range agents {
 		out[i].Agent = a
@@ -308,6 +317,9 @@ func (b *broker) discovery() []discoveredAgent {
 			}
 		}
 		s.Reason = agentReason(p, out[i].Agent)
+		if s.FIFOHeadState == "handoff_started" || s.FIFOHeadState == "delivery_uncertain" {
+			s.Reason = fmt.Sprintf("Message %s is %s and blocks later FIFO delivery.", s.FIFOHeadID, s.FIFOHeadState)
+		}
 		out[i].AgentStatus = s
 	}
 	// Optional diagnostics must not make a previously readable roster exceed
@@ -320,10 +332,27 @@ func (b *broker) discovery() []discoveredAgent {
 	return out
 }
 
-// One grouped read for all recipients. With a single min(), SQLite takes the
-// bare columns from the row holding that minimum.
-const mailStatusQuery = `SELECT recipient,` + mailCountsSQL + `,id,state,created,
- min(CASE WHEN ` + activeMailSQL + ` THEN seq END) FROM messages WHERE ` + unresolvedMailSQL + ` GROUP BY recipient`
+// Group the unresolved mailbox once. The oldest receipt and the FIFO head
+// can differ. Activity is limited to the latest 2048 broker events.
+const mailStatusQuery = `WITH backlog(recipient, queued, pending, total, head_seq, fifo_seq) AS (
+ SELECT recipient,` + mailCountsSQL + `,min(CASE WHEN ` + activeMailSQL + ` THEN seq END),
+ min(CASE WHEN ` + fifoBarrierSQL + ` THEN seq END)
+ FROM messages WHERE ` + unresolvedMailSQL + ` GROUP BY recipient
+), activity AS (
+ SELECT m.recipient,
+ max(CASE WHEN e.state='content_served' THEN e.at END) AS fetched,
+ max(CASE WHEN e.state IN ('acknowledged','replied') THEN e.at END) AS acked
+ FROM (SELECT message,state,at FROM events ORDER BY id DESC LIMIT 2048) e
+ JOIN messages m ON m.id=e.message
+ WHERE e.state IN ('content_served','acknowledged','replied') GROUP BY m.recipient
+), recipients AS (SELECT recipient FROM backlog UNION SELECT recipient FROM activity)
+ SELECT r.recipient,coalesce(b.queued,0),coalesce(b.pending,0),coalesce(b.total,0),
+ coalesce(head.id,''),coalesce(head.state,''),coalesce(head.created,0),
+ coalesce(fifo.id,''),coalesce(fifo.state,''),coalesce(a.fetched,0),coalesce(a.acked,0)
+ FROM recipients r LEFT JOIN backlog b ON b.recipient=r.recipient
+ LEFT JOIN activity a ON a.recipient=r.recipient
+ LEFT JOIN messages head ON head.recipient=r.recipient AND head.seq=b.head_seq
+ LEFT JOIN messages fifo ON fifo.recipient=r.recipient AND fifo.seq=b.fifo_seq AND b.queued>0`
 
 func (b *broker) mailStatus() (map[string]*AgentStatus, error) {
 	now := time.Now().UnixMilli()
@@ -337,17 +366,15 @@ func (b *broker) mailStatus() (map[string]*AgentStatus, error) {
 		var recipient string
 		var created int64
 		var total int
-		var seq sql.NullInt64
 		s := &AgentStatus{}
-		if err = rows.Scan(&recipient, &s.Queued, &s.Pending, &total, &s.HeadID, &s.HeadState, &created, &seq); err != nil {
+		if err = rows.Scan(&recipient, &s.Queued, &s.Pending, &total, &s.HeadID, &s.HeadState, &created,
+			&s.FIFOHeadID, &s.FIFOHeadState, &s.RecentFetch, &s.RecentAck); err != nil {
 			return nil, err
 		}
 		s.Overdue = total - s.Pending
-		if seq.Valid {
+		if s.HeadID != "" {
 			age := max(0, (now-created)/1000)
 			s.HeadAge = &age
-		} else {
-			s.HeadID, s.HeadState = "", ""
 		}
 		out[recipient] = s
 	}

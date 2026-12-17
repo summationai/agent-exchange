@@ -197,7 +197,7 @@ func TestNetworkRevocationBlocksNativeHandoffs(t *testing.T) {
 				}
 				if delivery == "manual" {
 					b.peers[api.ID].DeliveryMode = "manual"
-					result, err := b.checkInbox(b.peers[api.ID])
+					result, err := b.checkInbox(b.peers[api.ID], 1, false)
 					if err != nil {
 						t.Fatal(err)
 					}

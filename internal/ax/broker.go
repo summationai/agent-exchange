@@ -48,6 +48,7 @@ type Agent struct {
 	Connectivity   agentCapabilities     `json:"capabilities"`
 }
 type Message struct {
+	NotifyStatus    bool             `json:"notify_status,omitempty"`
 	TaskOutcome     string           `json:"task_outcome,omitempty"`
 	NetworkOrigin   *networkOrigin   `json:"network_origin,omitempty"`
 	RemoteMessageID string           `json:"remote_message_id,omitempty"`
@@ -212,10 +213,6 @@ func openBroker(dir string) (*broker, error) {
 	if e != nil {
 		return fail(e)
 	}
-	_, e = db.Exec(`BEGIN; INSERT INTO events(message,state,at,epoch) SELECT id,'delivery_uncertain',?,0 FROM messages WHERE state='handoff_started'; UPDATE messages SET state='delivery_uncertain' WHERE state='handoff_started'; COMMIT;`, time.Now().UnixMilli())
-	if e != nil {
-		return fail(e)
-	}
 	// Older brokers downgraded confirmed handoffs when disconnecting, including
 	// during an upgrade. Restore only recorded proof after the last handoff; this
 	// releases later mail without retrying the already accepted message.
@@ -223,10 +220,13 @@ func openBroker(dir string) (*broker, error) {
  SELECT state FROM events WHERE message=messages.id AND state IN ('wake_accepted','channel_written','content_served')
  AND id>coalesce((SELECT max(id) FROM events WHERE message=messages.id AND state='handoff_started'),0)
  ORDER BY (state='content_served') DESC,id DESC LIMIT 1)
- WHERE state='delivery_uncertain' AND EXISTS (
+ WHERE state IN ('handoff_started','delivery_uncertain') AND EXISTS (
  SELECT 1 FROM events WHERE message=messages.id AND state IN ('wake_accepted','channel_written','content_served')
  AND id>coalesce((SELECT max(id) FROM events WHERE message=messages.id AND state='handoff_started'),0));`)
 	if e != nil {
+		return fail(e)
+	}
+	if e = b.uncertain("", 0); e != nil {
 		return fail(e)
 	}
 	b.reapSessions(time.Now())
@@ -361,21 +361,25 @@ func (b *broker) event(id, state string, epoch int64) error {
 		return e
 	}
 	defer tx.Rollback()
+	if e = recordEvent(tx, id, state, epoch); e != nil {
+		return e
+	}
+	return tx.Commit()
+}
+
+func recordEvent(tx *sql.Tx, id, state string, epoch int64) error {
 	storedState := state
 	if state == "deferred_idle" {
 		storedState = "queued"
 	}
-	if _, e = tx.Exec("UPDATE messages SET state=? WHERE id=?", storedState, id); e != nil {
+	if _, e := tx.Exec("UPDATE messages SET state=? WHERE id=?", storedState, id); e != nil {
 		return e
 	}
 	at := time.Now().UnixMilli()
-	if _, e = tx.Exec("INSERT INTO events(message,state,at,epoch) VALUES(?,?,?,?)", id, state, at, epoch); e != nil {
+	if _, e := tx.Exec("INSERT INTO events(message,state,at,epoch) VALUES(?,?,?,?)", id, state, at, epoch); e != nil {
 		return e
 	}
-	if e = senderNotice(tx, id, state, at); e != nil {
-		return e
-	}
-	return tx.Commit()
+	return senderNotice(tx, id, state, at)
 }
 func (b *broker) disconnect(c *serverConn) {
 	b.mu.Lock()
@@ -393,8 +397,41 @@ func (b *broker) disconnect(c *serverConn) {
 	b.uncertain(p.ID, p.epoch)
 	b.peersChanged()
 }
-func (b *broker) uncertain(id string, epoch int64) {
-	_, _ = b.db.Exec(`BEGIN; INSERT INTO events(message,state,at,epoch) SELECT id,'delivery_uncertain',?,? FROM messages WHERE recipient=? AND state='handoff_started'; UPDATE messages SET state='delivery_uncertain' WHERE recipient=? AND state='handoff_started'; COMMIT;`, time.Now().UnixMilli(), epoch, id, id)
+func (b *broker) uncertain(recipient string, epoch int64) error {
+	tx, err := b.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	query := "SELECT id FROM messages WHERE state='handoff_started'"
+	var args []any
+	if recipient != "" {
+		query += " AND recipient=?"
+		args = append(args, recipient)
+	}
+	rows, err := tx.Query(query, args...)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	var ids []string
+	for rows.Next() {
+		var id string
+		if err = rows.Scan(&id); err != nil {
+			return err
+		}
+		ids = append(ids, id)
+	}
+	if err = rows.Err(); err != nil {
+		return err
+	}
+	rows.Close()
+	for _, id := range ids {
+		if err = recordEvent(tx, id, "delivery_uncertain", epoch); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
 }
 func (b *broker) auth(c *serverConn) (*peer, error) {
 	p := b.peers[c.agent]
@@ -431,6 +468,8 @@ func (b *broker) request(c *serverConn, method string, params json.RawMessage) (
 		Cause           json.RawMessage       `json:"state_cause"`
 		Policy          string                `json:"policy"`
 		Target          string                `json:"target"`
+		NamePrefix      string                `json:"name_prefix"`
+		NotifyStatus    bool                  `json:"notify_status"`
 		Text            string                `json:"text"`
 		ClientID        string                `json:"client_message_id"`
 		MessageID       string                `json:"message_id"`
@@ -438,6 +477,7 @@ func (b *broker) request(c *serverConn, method string, params json.RawMessage) (
 		NotificationID  string                `json:"notification_id"`
 		Receipt         string                `json:"receipt"`
 		TTL             json.RawMessage       `json:"ttl_seconds"`
+		Limit           json.RawMessage       `json:"limit"`
 		AfterSeq        json.RawMessage       `json:"after_seq"`
 		Mesh            string                `json:"mesh"`
 		LifecycleEvents bool                  `json:"lifecycle_events"`
@@ -654,7 +694,7 @@ func (b *broker) request(c *serverConn, method string, params json.RawMessage) (
 		return b.message(a.MessageID)
 	}
 	if c.agent == "" && method == "ax.inspect" {
-		return b.discovery(), nil
+		return b.discovery(a.NamePrefix), nil
 	}
 	if c.agent == "" && method == "ax.inspect_message" {
 		return b.status(a.MessageID)
@@ -766,7 +806,7 @@ func (b *broker) request(c *serverConn, method string, params json.RawMessage) (
 		p.seen = time.Now()
 		return p.Agent, b.save(p)
 	case "ax.list":
-		return b.discovery(), nil
+		return b.discovery(a.NamePrefix), nil
 	case "ax.report_task":
 		return b.reportNetworkTask(p, a.MessageID, a.State)
 	case "ax.pending":
@@ -776,7 +816,11 @@ func (b *broker) request(c *serverConn, method string, params json.RawMessage) (
 		}
 		return b.pending(p, after)
 	case "ax.check_inbox":
-		return b.checkInbox(p)
+		limit, err := integerArgument(a.Limit, "limit", 1, 1, inboxBatchLimit)
+		if err != nil {
+			return nil, err
+		}
+		return b.checkInbox(p, int(limit), len(a.Limit) != 0)
 	case "ax.thread":
 		return b.thread(p, a.MessageID, a.AfterMessage)
 	case "ax.send", "ax.reply", "ax.resend", "ax.follow_up":
@@ -784,7 +828,10 @@ func (b *broker) request(c *serverConn, method string, params json.RawMessage) (
 		if err != nil {
 			return nil, refuse("invalid_ttl", err.Error(), nil)
 		}
-		return b.send(p, a.Target, a.MessageID, a.Text, a.ClientID, int(ttl), method, a.Provenance, a.Data)
+		if a.NotifyStatus && method != "ax.send" {
+			return nil, refuse("invalid_parameters", "notify_status is available on new messages only", nil)
+		}
+		return b.sendImported(p, a.Target, a.MessageID, a.Text, a.ClientID, int(ttl), method, nil, sendContent{a.Provenance, a.Data, a.NotifyStatus})
 	case "ax.get_message", "ax.ack", "ax.receipt", "ax.status":
 		m, e := b.message(a.MessageID)
 		if e != nil {
@@ -996,18 +1043,14 @@ func safe(p *peer) bool {
 	}
 	return false
 }
-func (b *broker) send(p *peer, target, parent, text, key string, ttl int, method string, structured ...json.RawMessage) (any, error) {
-	return b.sendImported(p, target, parent, text, key, ttl, method, nil, structured...)
+
+type sendContent struct {
+	provenance, data json.RawMessage
+	notifyStatus     bool
 }
 
-func (b *broker) sendImported(p *peer, target, parent, text, key string, ttl int, method string, incoming *networkImport, structured ...json.RawMessage) (any, error) {
-	var provenance, data json.RawMessage
-	if len(structured) > 0 {
-		provenance = structured[0]
-	}
-	if len(structured) > 1 {
-		data = structured[1]
-	}
+func (b *broker) sendImported(p *peer, target, parent, text, key string, ttl int, method string, incoming *networkImport, content sendContent) (any, error) {
+	provenance, data, notifyStatus := content.provenance, content.data, content.notifyStatus
 	reply, resend, followup := method == "ax.reply", method == "ax.resend", method == "ax.follow_up"
 	if !validID.MatchString(key) {
 		return nil, refuse("invalid_client_message_id", "provide client_message_id and 1 to 65536 bytes of UTF-8 text", nil)
@@ -1029,6 +1072,9 @@ func (b *broker) sendImported(p *peer, target, parent, text, key string, ttl int
 	hashInputs := []any{target, parent, text, ttl, reply}
 	if len(provenance) > 0 || len(data) > 0 {
 		hashInputs = append(hashInputs, provenance, data)
+	}
+	if notifyStatus {
+		hashInputs = append(hashInputs, "notify_status")
 	}
 	hash := digest(string(raw(hashInputs)))
 	if resend {
@@ -1084,7 +1130,7 @@ func (b *broker) sendImported(p *peer, target, parent, text, key string, ttl int
 			return nil, e
 		}
 		text, parent, depth, resendOf = m.Text, m.Parent, m.Depth, m.ID
-		provenance, data = m.Provenance, m.Data
+		provenance, data, notifyStatus = m.Provenance, m.Data, m.NotifyStatus
 		if err := validateRelayContent(p, provenance, data); err != nil {
 			return nil, refuse("invalid_content", err.Error(), nil)
 		}
@@ -1158,6 +1204,9 @@ func (b *broker) sendImported(p *peer, target, parent, text, key string, ttl int
 	if to.Remote != nil && (p.Remote != nil || !b.networkRouteAllowed(to.Remote)) {
 		return nil, refuse("remote_route", "remote route is not authorized; transitive forwarding is not supported", nil)
 	}
+	if notifyStatus && to.Remote != nil {
+		return nil, refuse("invalid_parameters", "notify_status requires a local recipient; paired brokers report their own delivery stages", nil)
+	}
 	if to.Policy == "refuse" {
 		return nil, refuse("recipient_refuses", "recipient refuses messages", nil)
 	}
@@ -1208,7 +1257,7 @@ func (b *broker) sendImported(p *peer, target, parent, text, key string, ttl int
 	if thread == "" {
 		thread = id
 	}
-	m := Message{ID: id, Thread: thread, Sender: p.Agent, Recipient: to.ID, Text: text, Provenance: provenance, Data: data, Parent: parent, ResendOf: resendOf, Seq: seq, Created: now.UnixMilli(), Expires: now.Add(time.Duration(ttl) * time.Second).UnixMilli(), Depth: depth, State: "queued"}
+	m := Message{ID: id, Thread: thread, Sender: p.Agent, Recipient: to.ID, Text: text, Provenance: provenance, Data: data, Parent: parent, ResendOf: resendOf, Seq: seq, Created: now.UnixMilli(), Expires: now.Add(time.Duration(ttl) * time.Second).UnixMilli(), Depth: depth, State: "queued", NotifyStatus: notifyStatus}
 	if incoming != nil {
 		m.Expires = incoming.Expires
 		m.NetworkOrigin = &incoming.Origin
@@ -1239,6 +1288,16 @@ func (b *broker) sendImported(p *peer, target, parent, text, key string, ttl int
 	m, e = b.sendResult(tx, m, key)
 	if e != nil {
 		return nil, e
+	}
+	if notifyStatus {
+		state := m.Receipt.Recipient.State
+		switch {
+		case state == "permission-blocked", state == "binding-conflict", state == "blocked", state == "user-turn",
+			to.DeliveryMode == "manual" && state == "busy":
+			if e = storeSenderNotice(tx, m.ID, "needs_attention", m.Created, m.Receipt.Evidence); e != nil {
+				return nil, e
+			}
+		}
 	}
 	if e = tx.Commit(); e != nil {
 		return nil, e

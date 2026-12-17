@@ -153,6 +153,15 @@ func statusColumns(s *AgentStatus, now time.Time) string {
 	if s.HeadID != "" {
 		out += fmt.Sprintf(" head=%s(%s,%s)", s.HeadID, s.HeadState, compactAge(time.Duration(*s.HeadAge)*time.Second))
 	}
+	if s.FIFOHeadID != "" && s.FIFOHeadID != s.HeadID {
+		out += fmt.Sprintf(" fifo=%s(%s)", s.FIFOHeadID, s.FIFOHeadState)
+	}
+	if s.RecentFetch != 0 {
+		out += " fetched=" + compactAge(now.Sub(time.UnixMilli(s.RecentFetch)))
+	}
+	if s.RecentAck != 0 {
+		out += " acked=" + compactAge(now.Sub(time.UnixMilli(s.RecentAck)))
+	}
 	return out
 }
 
@@ -189,6 +198,23 @@ func compactToolResult(method string, result any, key string) any {
 		}
 		return result
 	case "ax.check_inbox":
+		var batch inboxBatch
+		if json.Unmarshal(raw(result), &batch) == nil && batch.Messages != nil {
+			messages := make([]object, 0, len(batch.Messages))
+			for _, m := range batch.Messages {
+				item := compactMessage(m, true)
+				item["guidance"] = strings.ReplaceAll(guidanceFor(m), "After sending, end your turn", "Finish handling the fetched batch, then end your turn")
+				messages = append(messages, item)
+			}
+			response := object{"messages": messages}
+			if batch.More {
+				response["more"] = true
+			}
+			if batch.WaitingReason != "" {
+				response["waiting_reason"] = batch.WaitingReason
+			}
+			return response
+		}
 		var received struct {
 			Message *Message `json:"message"`
 		}
@@ -203,6 +229,7 @@ func compactToolResult(method string, result any, key string) any {
 		}
 		out := compactMessage(m, method == "ax.get_message")
 		if method == "ax.get_message" {
+			out["summary"] = messageSummary("Received from "+m.Sender.Name, m, true)
 			return out
 		}
 		sent := &sendToolResult{Message: out, ClientMessageID: key, Submission: "submitted",
@@ -212,8 +239,11 @@ func compactToolResult(method string, result any, key string) any {
 				sent.Summary = messageSummary("Sent to "+r.Recipient.Name, m, false)
 			}
 			out["receipt"] = object{"recipient": object{"name": r.Recipient.Name, "state": r.Recipient.State, "external": externalPolicy(r.Recipient)}, "client_message_id": r.ClientID,
-				"snapshot_at_ms": r.At, "delivery_evidence": r.Evidence, "acknowledged": r.Acknowledged,
+				"snapshot_at_ms": r.At, "status": m.State, "delivery_evidence": r.Evidence, "acknowledged": r.Acknowledged,
 				"task_completion": r.TaskCompletion}
+			if m.NotifyStatus {
+				out["receipt"].(object)["notify_status"] = true
+			}
 			if r.Recipient.BindingError != "" {
 				out["receipt"].(object)["binding_error"] = r.Recipient.BindingError
 			}
@@ -256,6 +286,15 @@ func compactToolResult(method string, result any, key string) any {
 				}
 				if s.HeadID != "" {
 					entry["head_message_id"], entry["head_state"], entry["head_age_seconds"] = s.HeadID, s.HeadState, s.HeadAge
+				}
+				if s.FIFOHeadID != "" {
+					entry["fifo_head_message_id"], entry["fifo_head_state"] = s.FIFOHeadID, s.FIFOHeadState
+				}
+				if s.RecentFetch != 0 {
+					entry["recent_fetch_at_ms"] = s.RecentFetch
+				}
+				if s.RecentAck != 0 {
+					entry["recent_ack_at_ms"] = s.RecentAck
 				}
 				if s.LastSeen != 0 {
 					entry["last_seen_at_ms"] = s.LastSeen

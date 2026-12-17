@@ -62,7 +62,8 @@ func (d inboxDetail) text(now time.Time) string {
 	}
 	for _, interval := range []struct{ key, label string }{
 		{"queue_to_handoff", "Queue → handoff"}, {"handoff_to_native_receipt", "Handoff → native receipt"},
-		{"native_receipt_to_content_fetch", "Receipt → content fetch"}, {"queue_to_acknowledgment", "Queue → acknowledgment"},
+		{"native_receipt_to_content_fetch", "Receipt → content fetch"},
+		{"queue_to_content_fetch", "Queue → content fetch"}, {"queue_to_acknowledgment", "Queue → acknowledgment"},
 	} {
 		value := "unavailable / out of order"
 		if ms := d.Timing.Elapsed[interval.key]; ms != nil {

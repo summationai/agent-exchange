@@ -46,6 +46,66 @@ func TestFailureNoticeIsAtomicAndRecipientScoped(t *testing.T) {
 	}
 }
 
+func TestStatusNoticesAreOptInAndDeduplicated(t *testing.T) {
+	b, _ := localBroker(t)
+	sender, from, _ := endpoint(t, b, "web", testMesh)
+	recipient, to, _ := endpoint(t, b, "api", testMesh)
+	b.peers[recipient.ID].DeliveryMode = "manual"
+	request(t, b, to, "ax.presence", object{"state": "busy"})
+	args := object{"target": "api", "text": "first request", "client_message_id": "opt-in", "notify_status": true}
+	m := request(t, b, from, "ax.send", args).(Message)
+	if same := request(t, b, from, "ax.send", args).(Message); same.ID != m.ID {
+		t.Fatal("retry changed the message")
+	}
+	args["notify_status"] = false
+	if _, err := b.request(from, "ax.send", raw(args)); err == nil {
+		t.Fatal("changed notification preference reused the key")
+	}
+	other := request(t, b, from, "ax.send", object{"target": "api", "text": "second request", "client_message_id": "default"}).(Message)
+	request(t, b, to, "ax.check_inbox", object{"limit": 2})
+	for _, id := range []string{m.ID, m.ID, other.ID} {
+		request(t, b, to, "ax.ack", object{"message_id": id})
+	}
+	notices, err := b.notices(sender.ID)
+	if err != nil || len(notices) != 2 || notices[0].MessageID != m.ID || notices[1].MessageID != m.ID ||
+		notices[0].State != "needs_attention" || notices[0].Reason == "" || notices[1].State != "acknowledged" {
+		t.Fatalf("unexpected delivery notices: %+v (%v)", notices, err)
+	}
+}
+
+func TestUncertainNoticeFollowsQueueTimeAttentionAcrossRestart(t *testing.T) {
+	b, dir := localBroker(t)
+	sender, from, _ := endpoint(t, b, "web", testMesh)
+	recipient, to, _ := endpoint(t, b, "api", testMesh)
+	b.peers[recipient.ID].DeliveryMode = "manual"
+	m := request(t, b, from, "ax.send", object{"target": "api", "text": "task", "client_message_id": "task", "notify_status": true}).(Message)
+	notices, err := b.notices(sender.ID)
+	if err != nil || len(notices) != 1 || notices[0].State != "needs_attention" {
+		t.Fatalf("missing queue-time notice: %+v (%v)", notices, err)
+	}
+	request(t, b, from, "ax.ack_notification", object{"notification_id": notices[0].ID})
+	if err = b.event(m.ID, "handoff_started", to.epoch); err != nil {
+		t.Fatal(err)
+	}
+	b.db.Close()
+	reopened, err := openBroker(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reopened.db.Close()
+	if err = reopened.uncertain(recipient.ID, to.epoch); err != nil {
+		t.Fatal(err)
+	}
+	message, err := reopened.message(m.ID)
+	if err != nil || message.State != "delivery_uncertain" {
+		t.Fatalf("restart lost the FIFO barrier: %+v (%v)", message, err)
+	}
+	notices, err = reopened.notices(sender.ID)
+	if err != nil || len(notices) != 1 || notices[0].MessageID != m.ID || notices[0].State != "delivery_uncertain" {
+		t.Fatalf("restart lost the uncertainty notice: %+v (%v)", notices, err)
+	}
+}
+
 func TestExpiryAndNoticeRollbackTogether(t *testing.T) {
 	b, _ := localBroker(t)
 	_, from, _ := endpoint(t, b, "web", testMesh)

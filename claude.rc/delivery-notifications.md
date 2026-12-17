@@ -1,4 +1,4 @@
-# Delivery failure notifications
+# Delivery notifications
 
 Tracks [issue #3](https://github.com/summationai/agent-exchange/issues/3).
 
@@ -34,6 +34,10 @@ This introduces mailbox schema version 3. Older AX binaries reject that version
 rather than silently ignoring notification state. Do not install an older broker
 against an upgraded mailbox. The schema is upgraded when the new broker opens
 the mailbox; this source change does not replace any running process.
+
+## Opt-in status updates
+
+For a local recipient, set `notify_status: true` on `send_message` to request a notice when the recipient explicitly acknowledges the message. A reply already reaches the sender through the original thread. AX also records an attention notice if the recipient is blocked or needs a user turn at queue time, or if AX records an uncertain handoff during dispatch. The notice names the condition observed at that time. Use `delivery_status` for current evidence.
 
 ## Relay sender notices
 

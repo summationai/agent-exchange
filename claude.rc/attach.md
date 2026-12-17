@@ -31,7 +31,7 @@ An attached runtime has messaging tools but cannot launch peers through AX. Atta
 
 ## Receive on a user turn
 
-Without a wake adapter, discovery reports `wake=user_turn` and state `user-turn` after tool discovery. Ask the agent to check AX mail. It calls `check_inbox` once, receives the next permitted queued message, and replies or acknowledges normally. It can also call `list_notifications` once for delivery failures.
+Without a wake adapter, discovery reports `wake=user_turn` and state `user-turn` after tool discovery. Ask the agent to check AX mail. It calls `check_inbox` once with `limit: 5` to receive up to five permitted messages in FIFO order. Reply to or acknowledge each message individually. Omitting `limit` returns one message in the original response shape. It can also call `list_notifications` once to see delivery updates.
 
 The agent must not hold a turn open or repeatedly check for replies. AX's tool instructions make this limitation explicit. `list_pending` remains a read-only recovery tool; it neither delivers queued content nor acknowledges anything. If a receive response is lost, use it to locate already-fetched messages before requesting another item. Uncertain delivery blocks later FIFO handoffs until explicitly recovered.
 

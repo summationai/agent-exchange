@@ -2,7 +2,6 @@ package ax
 
 import (
 	"context"
-	"database/sql"
 	"errors"
 	"flag"
 	"fmt"
@@ -189,49 +188,109 @@ func attachedSessionOptions(dir, name, native, mode, socket, kind, external stri
 	return s, file, release, nil
 }
 
-// A manual endpoint receives only when its host gives it a turn. This is a
-// separate operation so list_pending remains a read-only recovery tool.
-func (b *broker) checkInbox(p *peer) (any, error) {
+const inboxBatchLimit = 5
+
+type inboxBatch struct {
+	Messages      []Message `json:"messages"`
+	More          bool      `json:"more,omitempty"`
+	WaitingReason string    `json:"waiting_reason,omitempty"`
+}
+
+// A manual endpoint receives only when its host gives it a turn. The broker
+// holds its request lock across selection, policy checks, and the commit.
+func (b *broker) checkInbox(p *peer, limit int, batch bool) (any, error) {
 	if p.DeliveryMode != "manual" {
 		return nil, errors.New("check_inbox is only for endpoints without automatic wake")
 	}
 	if !p.ready || p.State == "starting" || p.State == "blocked" || p.Native == "" || p.Policy != "accept" || !safe(p) {
 		return nil, errors.New("AX delivery is blocked by readiness or permission policy")
 	}
-	var id, state string
-	var expires int64
-	err := b.db.QueryRow("SELECT id,state,expires FROM messages WHERE recipient=? AND state IN ('queued','handoff_started','delivery_uncertain') ORDER BY seq LIMIT 1", p.ID).Scan(&id, &state, &expires)
-	if errors.Is(err, sql.ErrNoRows) {
+	rows, err := b.db.Query("SELECT id FROM messages WHERE recipient=?2 AND "+fifoBarrierSQL+" ORDER BY seq LIMIT ?3", time.Now().UnixMilli(), p.ID, limit+1)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var ids []string
+	for rows.Next() {
+		var id string
+		if err = rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		ids = append(ids, id)
+	}
+	if err = rows.Err(); err != nil {
+		return nil, err
+	}
+	rows.Close() // Message and sender lookups share the single DB connection.
+
+	result := inboxBatch{Messages: []Message{}}
+	budget := maxFrame - 4096 // Leave room for the broker and MCP response envelopes.
+	for _, id := range ids {
+		if len(result.Messages) == limit {
+			result.More = true
+			break
+		}
+		m, err := b.message(id)
+		if err != nil {
+			return nil, err
+		}
+		if m.State != "queued" {
+			result.WaitingReason = fmt.Sprintf("message %s has uncertain delivery; recover it explicitly with get_message before receiving more mail", id)
+			break
+		}
+		if !externalHandoff(p, m) || !b.networkHandoffAllowed(m, p) {
+			if batch {
+				result.WaitingReason = "Mailbox head is held by external delivery policy."
+			}
+			break
+		}
+		sender, err := b.messagePeer(b.db, m.Sender.ID)
+		if err != nil {
+			return nil, err
+		}
+		if !safe(sender) {
+			result.WaitingReason = permissionBlockReason("Sender", sender)
+			break
+		}
+		m.State = "content_served"
+		if batch {
+			size := max(len(raw(m)), len(raw(string(raw(compactMessage(m, true))))))
+			if size > budget {
+				if len(result.Messages) == 0 {
+					return nil, errors.New("message exceeds batch response budget; use check_inbox without limit")
+				}
+				result.More = true
+				break
+			}
+			budget -= size + 1
+		}
+		result.Messages = append(result.Messages, m)
+	}
+	if len(result.Messages) > 0 {
+		tx, err := b.db.Begin()
+		if err != nil {
+			return nil, err
+		}
+		defer tx.Rollback()
+		for _, m := range result.Messages {
+			if err = recordEvent(tx, m.ID, m.State, p.epoch); err != nil {
+				return nil, err
+			}
+		}
+		if err = tx.Commit(); err != nil {
+			return nil, err
+		}
+	}
+	if batch {
+		return result, nil
+	}
+	if result.WaitingReason != "" {
+		return nil, errors.New(result.WaitingReason)
+	}
+	if len(result.Messages) == 0 {
 		return object{"message": nil}, nil
 	}
-	if err != nil {
-		return nil, err
-	}
-	if state != "queued" {
-		return nil, fmt.Errorf("message %s has uncertain delivery; recover it explicitly with get_message before receiving more mail", id)
-	}
-	if expires <= time.Now().UnixMilli() {
-		return nil, errors.New("the oldest message expired; check again on the next user turn")
-	}
-	m, err := b.message(id)
-	if err != nil {
-		return nil, err
-	}
-	if !externalHandoff(p, m) || !b.networkHandoffAllowed(m, p) {
-		return object{"message": nil}, nil
-	}
-	sender, err := b.messagePeer(b.db, m.Sender.ID)
-	if err != nil {
-		return nil, err
-	}
-	if !safe(sender) {
-		return nil, errors.New(permissionBlockReason("Sender", sender))
-	}
-	if err = b.event(id, "content_served", p.epoch); err != nil {
-		return nil, err
-	}
-	m.State = "content_served"
-	return object{"message": m}, nil
+	return object{"message": result.Messages[0]}, nil
 }
 
 func sessionInstructions(s Session) string {
@@ -241,7 +300,7 @@ func sessionInstructions(s Session) string {
 	if s.DeliveryMode != "manual" {
 		return instructions
 	}
-	return "This AX endpoint cannot wake you automatically. On a user request to check mail, call check_inbox once to receive the next message and list_notifications once for delivery failures. Use list_pending to recover previously fetched messages; never replay work automatically. After sending, end your turn and tell the user that replies require another user turn. Never poll or sleep waiting. " + delegation
+	return "This AX endpoint cannot wake you automatically. On a user request to check mail, call check_inbox once with limit 5 to receive a batch and list_notifications once for delivery updates. Use list_pending to recover previously fetched messages; never replay work automatically. Finish handling the fetched batch before ending your turn. Replies require another user turn. Never poll or sleep waiting. " + delegation
 }
 
 func sessionTools(s Session) []object {
@@ -254,7 +313,8 @@ func sessionTools(s Session) []object {
 			delete(tool["inputSchema"].(object)["properties"].(object), "provenance")
 		}
 		if s.DeliveryMode == "manual" {
-			tool["description"] = strings.ReplaceAll(tool["description"].(string), "AX wakes you for replies.", "Replies can be fetched on your next user turn.")
+			description := strings.ReplaceAll(tool["description"].(string), "AX wakes you for replies.", "Replies can be fetched on your next user turn.")
+			tool["description"] = strings.ReplaceAll(description, "End your turn after sending", "Finish handling any fetched batch, then end your turn")
 		}
 		list = append(list, tool)
 	}

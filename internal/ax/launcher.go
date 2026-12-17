@@ -517,7 +517,7 @@ harness, which also receives the name when it can display one.
 
 Ask either agent to message another by name.
 
-  ax agents                     List local agents
+  ax agents [NAME_PREFIX]       List agents visible to this runtime
   ax attach -n NAME -s SESSION   Join an existing runtime over MCP stdio
   ax verify NAME                Verify a request and reply with an agent
   ax inbox [-a NAME] [-t THREAD_ID] [-s STATE]  Inspect local delivery timelines
@@ -707,13 +707,24 @@ Ask either agent to message another by name.
 		var result any
 		switch args[0] {
 		case "agents":
+			filter := object{}
+			if len(args) > 2 {
+				return errors.New("usage: ax agents [NAME_PREFIX]")
+			}
+			if len(args) == 2 {
+				filter["name_prefix"] = args[1]
+			}
 			var agents []discoveredAgent
-			e = c.call("ax.inspect", object{}, &agents)
+			e = c.call("ax.inspect", filter, &agents)
 			if e != nil {
 				return e
 			}
 			if len(agents) == 0 {
-				fmt.Println("No AX agents yet. Launch a named session with ax HARNESS --name NAME.")
+				if len(args) == 2 {
+					fmt.Printf("No AX agents match %q.\n", args[1])
+				} else {
+					fmt.Println("No AX agents yet. Launch a named session with ax HARNESS -n NAME.")
+				}
 			}
 			printAgents(os.Stdout, agents, time.Now())
 			return nil

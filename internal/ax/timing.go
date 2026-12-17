@@ -41,6 +41,7 @@ func messageTiming(m Message, events []object) object {
 			"queue_to_handoff":                delta(stages["queued"], stages["handoff_started"]),
 			"handoff_to_native_receipt":       delta(stages["handoff_started"], receipt),
 			"native_receipt_to_content_fetch": delta(receipt, stages["content_served"]),
+			"queue_to_content_fetch":          delta(stages["queued"], stages["content_served"]),
 			"queue_to_acknowledgment":         delta(stages["queued"], stages["acknowledged"]),
 		},
 		"guidance": "Broker observations, not model processing time. Queue time is recorded inside the durable send transaction. Null means unobserved or out-of-order timing. Native receipts may arrive after content fetch. Turn start is unavailable. Queue context is historical; ready does not prove idle. Acknowledgment does not prove task completion.",

@@ -51,6 +51,8 @@ Delivery evidence progresses from queued to native handoff, content fetch, and a
 
 `ax agents` and `list_agents` show local agents' active backlog, the oldest active unacknowledged message, and why mail waits. `overdue` (`overdue_count`) counts records past their delivery deadline that no longer appear in the recovery list. An in-progress or uncertain handoff still counts as active while it blocks later mail. `since` (`state_changed_at_ms`) dates the lifecycle state and `seen` (`last_seen_at_ms`) the last bridge heartbeat; a broker restart clears `since` and the cause behind `reason`. `offline`, `inactive` and `permission-blocked` begin without a lifecycle change and show no `since`.
 
+Use `ax agents PREFIX` or pass `name_prefix` to `list_agents` to narrow discovery. If queued mail is waiting, `fifo_head_message_id` identifies the next handoff in order. It may differ from the oldest unacknowledged message. Recent fetch and acknowledgment times come from the last 2,048 broker events and appear when observed.
+
 A long `since` on `busy` with a recent `seen` proves a live bridge, not a running turn; check the terminal. Claude's `reason` names a permission prompt's tool or says a question awaits the user.
 
 AX 0.6.1 notifies the sender when queued mail expires or is refused. These notifications report delivery failure; they do not resend the task.

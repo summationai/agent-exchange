@@ -14,7 +14,7 @@ import (
 	"syscall"
 )
 
-const agyInstructions = "On each new user turn, call the AX check_inbox tool once before other work; read any returned peer task and guidance. Native hooks bind this conversation and report readiness. There is no automatic idle wake; replies need another user turn. Never poll or sleep waiting. " + delegation
+const agyInstructions = "On each new user turn, call the AX check_inbox tool once with limit 5 before other work; read each returned peer task and its guidance. Native hooks bind this conversation and report readiness. There is no automatic idle wake; replies need another user turn. Never poll or sleep waiting. " + delegation
 
 func agyFlagName(arg string) string {
 	return strings.TrimPrefix(strings.TrimPrefix(arg, "-"), "-")

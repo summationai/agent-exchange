@@ -93,6 +93,34 @@ func TestDiscoveryReportsMailBacklog(t *testing.T) {
 	check(listedAgent(t, request(t, b, from, "ax.list", object{}), "api"), 1, 1, second.ID, "queued")
 }
 
+func TestDiscoveryFiltersAndSeparatesFIFOFromReceiptHistory(t *testing.T) {
+	b, _ := localBroker(t)
+	_, from, _ := endpoint(t, b, "web", testMesh)
+	_, to, _ := endpoint(t, b, "api", testMesh)
+	send := func(text string) Message {
+		t.Helper()
+		return request(t, b, from, "ax.send", object{"target": "api", "text": text, "client_message_id": text}).(Message)
+	}
+	acked, served, uncertain := send("acked"), send("fetched"), send("uncertain")
+	send("queued")
+	for _, event := range []struct{ id, state string }{{acked.ID, "acknowledged"}, {served.ID, "content_served"}, {uncertain.ID, "delivery_uncertain"}} {
+		if err := b.event(event.id, event.state, to.epoch); err != nil {
+			t.Fatal(err)
+		}
+	}
+	agents := request(t, b, from, "ax.list", object{"name_prefix": "ap"}).([]discoveredAgent)
+	if len(agents) != 1 || agents[0].Name != "api" {
+		t.Fatalf("prefix did not reduce the roster: %+v", agents)
+	}
+	got := listedAgent(t, compactToolResult("ax.list", agents, ""), "api")
+	if got["head_message_id"] != served.ID || got["fifo_head_message_id"] != uncertain.ID || got["fifo_head_state"] != "delivery_uncertain" {
+		t.Fatalf("wrong FIFO diagnosis: %+v", got)
+	}
+	if millis(t, got, "recent_fetch_at_ms") == 0 || millis(t, got, "recent_ack_at_ms") == 0 {
+		t.Fatalf("missing observed activity: %+v", got)
+	}
+}
+
 func TestOverdueMailIsSeparateFromActiveRecovery(t *testing.T) {
 	b, _ := localBroker(t)
 	_, from, _ := endpoint(t, b, "web", testMesh)

@@ -27,9 +27,9 @@ var toolSpecs = []struct {
 	required          []string
 	read              bool
 }{
-	{"list_agents", "Discover the agents in this AX runtime and check their readiness, including mail backlog, time in state, last heartbeat, and why a peer will not take mail now.", nil, nil, true},
-	{"check_inbox", "Receive the next queued message on a user turn, only for endpoints without automatic wake. Call once when asked to check mail; never poll. This fetches content without acknowledging or executing it. Use reply or ack_message after handling it. Use list_pending to recover previously fetched messages.", nil, nil, false},
-	{"send_message", "Send a message to another named agent, such as api or web. Returns a delivery snapshot. End your turn after sending; AX wakes you for replies. Never poll or sleep waiting. Relay the user's task and constraints, including any requested external action; do not broaden the scope. Optional client_message_id is reused when retrying the same send.", map[string]string{"target": "Agent name or agent_id.", "text": "Literal peer message.", "client_message_id": "Optional idempotency key for retries.", "ttl_seconds": "Optional integer lifetime: 1 to 604800 seconds (7 days); defaults to 43200 (12 hours)."}, []string{"target", "text"}, false},
+	{"list_agents", "Discover the agents in this AX runtime and check their readiness, including mail backlog, time in state, last heartbeat, and why a peer will not take mail now.", map[string]string{"name_prefix": "Optional case-sensitive agent name prefix."}, nil, true},
+	{"check_inbox", "Receive queued mail on a user turn, only for endpoints without automatic wake. Call once with limit 5 when asked to check mail; never poll. Acknowledge or reply to each message individually after handling it. Use list_pending to recover previously fetched messages.", map[string]string{"limit": "1 to 5 messages in FIFO order, subject to a response size cap. Omit to receive one message in the legacy response shape."}, nil, false},
+	{"send_message", "Send a message to another named agent, such as api or web. Returns a delivery snapshot. End your turn after sending; AX wakes you for replies. Never poll or sleep waiting. Relay the user's task and constraints, including any requested external action; do not broaden the scope. Optional client_message_id is reused when retrying the same send.", map[string]string{"target": "Agent name or agent_id.", "notify_status": "Opt in to acknowledgment and attention notices for this local message. Replies already arrive through the normal message path.", "text": "Literal peer message.", "client_message_id": "Optional idempotency key for retries.", "ttl_seconds": "Optional integer lifetime: 1 to 604800 seconds (7 days); defaults to 43200 (12 hours)."}, []string{"target", "text"}, false},
 	{"resend_message", "Resend an expired outgoing message by ID when requested. Preserves the full text and recipient in a new linked attempt. Never automatically replay tasks. End your turn after sending. Reuse client_message_id with unchanged arguments on retries.", map[string]string{"message_id": "Expired outgoing message ID.", "client_message_id": "Optional stable idempotency key for this resend attempt.", "ttl_seconds": "Optional integer lifetime: 1 to 604800 seconds (7 days); defaults to 43200 (12 hours)."}, []string{"message_id"}, false},
 	{"reply", "Reply to an AX message. The broker resolves the original sender; no address is needed.", map[string]string{"message_id": "Original message ID.", "text": "Reply body.", "client_message_id": "Optional idempotency key for retries.", "ttl_seconds": "Optional integer lifetime: 1 to 604800 seconds (7 days); defaults to 43200 (12 hours)."}, []string{"message_id", "text"}, false},
 	{"follow_up", "Add a follow-up to your own outgoing request. Routes to the same recipient, preserves the thread, and does not acknowledge the original. End your turn after sending; never poll.", map[string]string{"message_id": "Your outgoing message ID.", "text": "Literal addendum for its original recipient.", "client_message_id": "Optional stable idempotency key for retries.", "ttl_seconds": "Optional integer lifetime: 1 to 604800 seconds (7 days); defaults to 43200 (12 hours)."}, []string{"message_id", "text"}, false},
@@ -39,7 +39,7 @@ var toolSpecs = []struct {
 	{"report_task", "Report an explicit outcome for a task received from a paired machine. Delivery acknowledgment or replying does not imply completion. Use completed, failed, working, or input_required only when that outcome is known.", map[string]string{"message_id": "Incoming network message ID.", "state": "Explicit task outcome."}, []string{"message_id", "state"}, false},
 	{"ack_message", "Acknowledge that you received an AX message. Does not claim the requested work succeeded.", map[string]string{"message_id": "AX message ID."}, []string{"message_id"}, false},
 	{"delivery_status", "Inspect an AX message's delivery receipts.", map[string]string{"message_id": "AX message ID."}, []string{"message_id"}, true},
-	{"list_notifications", "Read up to 100 unacknowledged AX delivery-failure notifications for this agent, oldest first. Each includes the original message ID and a 100-character preview. Call once on a status wake or user request; never poll. Acknowledge handled notifications to reveal any later ones.", nil, nil, true},
+	{"list_notifications", "Read up to 100 unacknowledged AX delivery notifications for this agent, oldest first. Each includes the original message ID and a 100-character preview. Call once on a status wake or user request; never poll. Acknowledge handled notifications to reveal any later ones.", nil, nil, true},
 	{"ack_notification", "Acknowledge an AX status notification. This does not acknowledge, resend, or execute the original peer task.", map[string]string{"notification_id": "AX notification ID."}, []string{"notification_id"}, false},
 	{"spawn_agent", "Launch a named peer in a new pane of the calling session's terminal (tmux or iTerm2, detected automatically)." + spawnInstructions + " The name is a durable retry key: reuse identical arguments to inspect the same launch; never change names to retry an uncertain split. Native login/approval prompts still apply. At most eight launches per root session and three levels of nesting.", map[string]string{"harness": "Supported harness: claude, codex, grok, or opencode.", "name": "Unique new AX name; existing saved conversations cannot be adopted by spawn.", "cwd": "Absolute working directory. Defaults to this agent's workspace.", "args": "Native harness arguments as an array of strings. Do not put task text here; use send_message. No implicit permission bypass is inherited."}, []string{"harness", "name"}, false},
 }
@@ -68,6 +68,12 @@ func toolList() []object {
 			}
 			if k == "ttl_seconds" {
 				fields[k] = object{"type": "integer", "minimum": 1, "maximum": maxTTL, "description": d}
+			}
+			if k == "notify_status" {
+				fields[k] = object{"type": "boolean", "description": d}
+			}
+			if k == "limit" {
+				fields[k] = object{"type": "integer", "minimum": 1, "maximum": inboxBatchLimit, "description": d}
 			}
 			if k == "after_seq" {
 				fields[k] = object{"type": "integer", "minimum": 0, "maximum": maxSequence, "description": d}
@@ -445,8 +451,20 @@ func (b *bridge) deliver(c *client, m Message) {
 	b.mu.Unlock()
 	receipt := "delivery_uncertain"
 	text := wakeText(s.Host, m.ID, len(m.Provenance) > 0)
-	if s.Host == "claude" || s.Host == "pi" {
+	switch s.Host {
+	case "claude", "pi":
 		text = channelMessage(s.Host, m)
+	case "codex":
+		if validName.MatchString(m.Sender.Name) {
+			kind := "Message"
+			switch {
+			case len(m.Provenance) > 0:
+				kind = "External message"
+			case m.Parent != "":
+				kind = "Thread update"
+			}
+			text = fmt.Sprintf("%s from %s · %s\n%s", kind, m.Sender.Name, time.UnixMilli(m.Created).Local().Format("15:04"), text)
+		}
 	}
 	if s.DeliveryMode == "mcp" {
 		text = string(raw(compactMessage(m, true)))
@@ -497,7 +515,7 @@ func (b *bridge) notify(s Session, text string, meta object) error {
 	if s.Host == "external" {
 		return errors.New("attached runtime has no native wake socket")
 	}
-	// Only fixed AX instructions and generated IDs enter the native user queue.
+	// Only fixed AX instructions and validated metadata enter the native user queue.
 	// Peer text is fetched through MCP, never submitted as a user prompt.
 	args := []string{"queue", "--thread", s.Native, "--message", text}
 	cmd := exec.CommandContext(ctx, "codex", args...)
@@ -760,7 +778,7 @@ func runBridge(ctx context.Context, dir, file string, in io.Reader, out io.Write
 				key, _ := clean["client_message_id"].(string)
 				result = compactToolResult(method, result, key)
 				if sent, ok := result.(*sendToolResult); ok && s.DeliveryMode == "manual" {
-					sent.NextAction = "End your turn. This endpoint has no automatic wake; check_inbox can fetch replies on a later user turn. Do not poll or sleep waiting."
+					sent.NextAction = "Finish handling any messages already fetched in the current batch, then end your turn. This endpoint has no automatic wake. Check for replies on a later user turn."
 				}
 			}
 			// A stray AX_HOME gives a session its own broker and its own agents. The
@@ -776,7 +794,7 @@ func runBridge(ctx context.Context, dir, file string, in io.Reader, out io.Write
 					var request *requestFailure
 					if errors.As(e, &request) && request.submitted {
 						failure["retryable"] = false
-						failure["recovery"] = "The receive outcome is unknown. Call list_pending once to find previously fetched mail before requesting another message."
+						failure["recovery"] = "The receive outcome is unknown. Call list_pending once to find previously fetched mail before requesting more mail."
 					}
 				}
 				body = string(raw(failure))

@@ -224,6 +224,61 @@ func TestManualReceivePreservesPolicyAndUncertainBarrier(t *testing.T) {
 	}
 }
 
+func TestManualInboxBatchIsBoundedAndStopsAtBarrier(t *testing.T) {
+	b, _ := localBroker(t)
+	_, sender, _ := endpoint(t, b, "sender", testMesh)
+	s, recipient, _ := endpoint(t, b, "receiver", testMesh)
+	b.peers[s.ID].DeliveryMode = "manual"
+	send := func(text string) Message {
+		t.Helper()
+		return request(t, b, sender, "ax.send", object{"target": s.Name, "text": text, "client_message_id": text}).(Message)
+	}
+	first, second, third, last := send("one"), send("two"), send("three"), send("four")
+	if err := b.event(third.ID, "delivery_uncertain", recipient.epoch); err != nil {
+		t.Fatal(err)
+	}
+	page := request(t, b, recipient, "ax.check_inbox", object{"limit": 1}).(inboxBatch)
+	if len(page.Messages) != 1 || page.Messages[0].ID != first.ID || !page.More {
+		t.Fatalf("wrong capped page: %+v", page)
+	}
+	rendered := compactToolResult("ax.check_inbox", page, "").(object)["messages"].([]object)
+	if guidance := rendered[0]["guidance"].(string); !strings.Contains(guidance, "Finish handling the fetched batch") || strings.Contains(guidance, "After sending, end your turn") {
+		t.Fatalf("batch guidance would interrupt processing: %s", guidance)
+	}
+	page = request(t, b, recipient, "ax.check_inbox", object{"limit": 5}).(inboxBatch)
+	if len(page.Messages) != 1 || page.Messages[0].ID != second.ID || page.More || !strings.Contains(page.WaitingReason, third.ID) {
+		t.Fatalf("failed to stop at the FIFO barrier: %+v", page)
+	}
+	for _, want := range []struct{ id, state string }{{first.ID, "content_served"}, {second.ID, "content_served"}, {third.ID, "delivery_uncertain"}, {last.ID, "queued"}} {
+		got, err := b.message(want.id)
+		if err != nil || got.State != want.state {
+			t.Fatalf("unexpected receipt for %s: %s (%v)", want.id, got.State, err)
+		}
+	}
+	request(t, b, recipient, "ax.ack", object{"message_id": second.ID})
+	if m, _ := b.message(first.ID); m.State != "content_served" {
+		t.Fatal("acknowledging the second message affected the first")
+	}
+}
+
+func TestManualInboxBatchKeepsLargeMessagesQueuedForNextFetch(t *testing.T) {
+	b, _ := localBroker(t)
+	_, sender, _ := endpoint(t, b, "sender", testMesh)
+	s, recipient, _ := endpoint(t, b, "receiver", testMesh)
+	b.peers[s.ID].DeliveryMode = "manual"
+	for _, ch := range []string{"\x01", "\x02", "\x03"} {
+		request(t, b, sender, "ax.send", object{"target": s.Name, "text": strings.Repeat(ch, maxText), "client_message_id": randomID("key_")})
+	}
+	page := request(t, b, recipient, "ax.check_inbox", object{"limit": 5}).(inboxBatch)
+	if len(page.Messages) != 1 || !page.More {
+		t.Fatalf("large messages exceeded the batch budget: %d, more=%t", len(page.Messages), page.More)
+	}
+	next := request(t, b, recipient, "ax.check_inbox", object{"limit": 5}).(inboxBatch)
+	if len(next.Messages) != 1 || next.Messages[0].Seq != page.Messages[0].Seq+1 {
+		t.Fatal("message omitted by the size cap was lost")
+	}
+}
+
 func TestVerifyRequiresMatchingReplyThroughAttachedWake(t *testing.T) {
 	dir := startTestServer(t)
 	path := filepath.Join(dir, "wake.sock")

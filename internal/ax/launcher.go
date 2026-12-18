@@ -642,12 +642,8 @@ Ask either agent to message another by name.
 		if err := resourcePause(dir, time.Now()); err != nil {
 			return err
 		}
-		// Keep the monitor alive after it cancels Serve, so a hot shutdown
-		// cannot disable its own fallback. The defer stops it when Serve returns.
-		stopResources := watchResources(context.Background(), dir, cancel, func() { os.Exit(75) })
-		defer stopResources()
 		go watchDiagnosticLog(ctx, dir, "broker.log")
-		return Serve(ctx, dir)
+		return serve(ctx, dir, func() { os.Exit(75) })
 	case "claude", "codex", "grok", "opencode", "pi", "agy":
 		return Launch(ctx, dir, args[0], args[1:])
 	case "agy-hook":
@@ -663,10 +659,11 @@ Ask either agent to message another by name.
 		}
 		defer func() {
 			if cpu, err := processCPU(); err == nil {
-				_, _ = reportCPU(dir, time.Now(), cpu)
+				_, _ = reportCPU(dir, cpu)
 			}
 		}()
-		if err := agyHook(dir, agyFile, args[1], os.Stdin, os.Stdout); err != nil {
+		var paused *resourcePaused
+		if err := agyHook(dir, agyFile, args[1], os.Stdin, os.Stdout); err != nil && !errors.As(err, &paused) {
 			fmt.Fprintln(os.Stderr, "AX Antigravity hook:", err)
 		}
 		return nil
@@ -677,10 +674,15 @@ Ask either agent to message another by name.
 		}
 		defer func() {
 			if cpu, err := processCPU(); err == nil {
-				_, _ = reportCPU(dir, time.Now(), cpu)
+				_, _ = reportCPU(dir, cpu)
 			}
 		}()
-		return Hook(dir, os.Getenv("AX_SESSION_FILE"), os.Stdin)
+		err := Hook(dir, os.Getenv("AX_SESSION_FILE"), os.Stdin)
+		var paused *resourcePaused
+		if errors.As(err, &paused) {
+			return nil
+		}
+		return err
 	case "inbox":
 		if err := resourcePause(dir, time.Now()); err != nil {
 			return err

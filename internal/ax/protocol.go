@@ -245,6 +245,11 @@ func (c *client) callContext(ctx context.Context, method string, args any, out a
 		}
 	}
 	if p.Error != nil {
+		if p.Error.Code == resourcePausedCode {
+			if until, ok := p.Error.Data["paused_until_ms"].(float64); ok && until > 0 {
+				return &resourcePaused{Until: time.UnixMilli(int64(until))}
+			}
+		}
 		return p.Error
 	}
 	if out != nil {

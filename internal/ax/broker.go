@@ -232,7 +232,34 @@ func openBroker(dir string) (*broker, error) {
 	b.reapSessions(time.Now())
 	return b, nil
 }
+
+const brokerConnectionLimit = 128
+const watchdogConnectionSlots = 16
+
 func Serve(ctx context.Context, dir string) error {
+	return serve(ctx, dir, nil)
+}
+
+func serve(ctx context.Context, dir string, hardStop func()) error {
+	saved, err := readBudget(dir)
+	if err != nil {
+		return err
+	}
+	resources := &resourceMonitor{now: time.Now, save: func(until int64) error { return writeResourceCooldown(dir, until) }}
+	resources.observeCooldown(saved.PausedUntil)
+	if hardStop != nil {
+		// Watch database startup and shutdown too. During cooldown, the
+		// listener remains available for watchdog reports.
+		stop := watchCPU(context.Background(), dir, func() {}, hardStop, false, func(_ time.Time, cpu time.Duration) int64 {
+			legacy, err := readBudget(dir)
+			resources.readFailed.Store(err != nil)
+			if err == nil {
+				resources.observeCooldown(legacy.PausedUntil)
+			}
+			return resources.report(cpu)
+		})
+		defer stop()
+	}
 	l, lock, e := listenLocal(dir)
 	if e != nil {
 		return e
@@ -256,15 +283,26 @@ func Serve(ctx context.Context, dir string) error {
 	go func() {
 		t := time.NewTicker(time.Second)
 		defer t.Stop()
+		var reapAfter time.Time
 		for {
 			select {
 			case <-done:
 				return
 			case <-t.C:
 				b.mu.Lock()
-				b.reapSessions(time.Now())
-				b.cleanup(time.Now())
-				b.dispatch()
+				now := time.Now()
+				if resources.pauseError() != nil {
+					reapAfter = now.Add(peerReconnectGrace)
+				} else {
+					// Retain the reconnect window that peers previously got
+					// from a broker restart, even after a delayed timer tick.
+					cooldownEnd := time.UnixMilli(resources.pausedUntil())
+					if !now.Before(reapAfter) && now.Sub(cooldownEnd) >= peerReconnectGrace {
+						b.reapSessions(now)
+					}
+					b.cleanup(now)
+					b.dispatch()
+				}
 				b.mu.Unlock()
 			}
 		}
@@ -272,6 +310,7 @@ func Serve(ctx context.Context, dir string) error {
 	var wg sync.WaitGroup
 	var cm sync.Mutex
 	conns := map[*serverConn]bool{}
+	mailboxConnections := 0
 	defer func() {
 		cm.Lock()
 		for c := range conns {
@@ -294,7 +333,7 @@ func Serve(ctx context.Context, dir string) error {
 			continue
 		}
 		cm.Lock()
-		if len(conns) >= 128 {
+		if len(conns) >= brokerConnectionLimit+watchdogConnectionSlots {
 			cm.Unlock()
 			c.Close()
 			continue
@@ -305,9 +344,21 @@ func Serve(ctx context.Context, dir string) error {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			defer func() { cm.Lock(); delete(conns, sc); cm.Unlock() }()
+			mailbox := false
+			defer func() {
+				cm.Lock()
+				if mailbox {
+					mailboxConnections--
+				}
+				delete(conns, sc)
+				cm.Unlock()
+			}()
 			defer sc.Close()
-			defer b.disconnect(sc)
+			defer func() {
+				if sc.agent != "" || sc.networkDone != nil {
+					b.disconnect(sc)
+				}
+			}()
 			for {
 				sc.SetReadDeadline(time.Now().Add(20 * time.Second))
 				p, e := readFrame(sc)
@@ -317,7 +368,39 @@ func Serve(ctx context.Context, dir string) error {
 				if len(p.ID) == 0 {
 					return
 				}
+				// Resource reports are same-user local IPC and never wait for
+				// the mailbox mutex, SQLite, or cooldown persistence.
+				if p.Method == resourceReportMethod {
+					var cpu int64
+					reply := packet{ID: p.ID}
+					if json.Unmarshal(p.Params, &cpu) != nil || cpu < 0 {
+						reply.Error = &rpcError{Code: -32602, Message: "invalid CPU sample"}
+					} else {
+						reply.Result = raw(resources.report(time.Duration(cpu)))
+					}
+					if sc.send(reply) != nil || !mailbox {
+						return // A one-shot watchdog report releases the socket.
+					}
+					continue
+				}
+				if !mailbox {
+					cm.Lock()
+					if mailboxConnections == brokerConnectionLimit {
+						cm.Unlock()
+						return
+					}
+					mailboxConnections++
+					mailbox = true
+					cm.Unlock()
+				}
 				b.mu.Lock()
+				if pause := resources.pauseError(); pause != nil {
+					b.mu.Unlock()
+					if sc.send(packet{ID: p.ID, Error: pause}) != nil {
+						return
+					}
+					continue
+				}
 				result, e := b.request(sc, p.Method, p.Params)
 				if p.Method == "ax.send" || p.Method == "ax.reply" || p.Method == "ax.follow_up" || p.Method == "ax.resend" || p.Method == "ax.presence" || p.Method == "ax.ready" {
 					b.networkChanged()
@@ -340,7 +423,9 @@ func Serve(ctx context.Context, dir string) error {
 					continue
 				}
 				b.mu.Lock()
-				b.dispatch()
+				if resources.pauseError() == nil {
+					b.dispatch()
+				}
 				b.mu.Unlock()
 			}
 		}()

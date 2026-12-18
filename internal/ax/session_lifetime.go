@@ -10,6 +10,8 @@ import (
 	"time"
 )
 
+const peerReconnectGrace = 30 * time.Second
+
 func (b *broker) messagePeer(q interface{ QueryRow(string, ...any) *sql.Row }, id string) (*peer, error) {
 	if p := b.peers[id]; p != nil {
 		return p, nil
@@ -93,7 +95,7 @@ func (b *broker) reapSession(p *peer, now time.Time) {
 		return // Legacy or externally enrolled bridges may have no launcher lock.
 	}
 	// A pane reservation or legacy bridge gets a short startup/reconnect window.
-	if (p.State == "starting" || os.IsNotExist(err)) && now.Sub(p.enrolled) < 30*time.Second {
+	if (p.State == "starting" || os.IsNotExist(err)) && now.Sub(p.enrolled) < peerReconnectGrace {
 		return
 	}
 	before := p.Agent

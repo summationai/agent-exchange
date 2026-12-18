@@ -3,11 +3,13 @@ package ax
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"io"
+	"net"
 	"os"
 	"path/filepath"
+	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 )
@@ -15,6 +17,21 @@ import (
 const resourcePeriod = 2 * time.Second
 const resourceWindow = 10 * time.Second
 const resourceCooldown = time.Minute
+const resourceReportMethod = "ax.resource.report"
+const resourcePausedCode = -32004
+
+// Each helper remembers an observed cooldown even when the broker could not
+// persist it, so its own reconnect loop observes the same deadline.
+var localCooldowns = struct {
+	sync.Mutex
+	until map[string]int64
+}{until: map[string]int64{}}
+
+func rememberCooldown(dir string, until int64) {
+	localCooldowns.Lock()
+	defer localCooldowns.Unlock()
+	localCooldowns.until[dir] = max(localCooldowns.until[dir], until)
+}
 
 type cpuBucket struct {
 	Second int64 `json:"second"`
@@ -51,6 +68,15 @@ func readBudget(dir string) (resourceBudget, error) {
 }
 
 func resourcePause(dir string, now time.Time) error {
+	localCooldowns.Lock()
+	until := localCooldowns.until[dir]
+	if until <= now.UnixMilli() {
+		delete(localCooldowns.until, dir)
+	}
+	localCooldowns.Unlock()
+	if until > now.UnixMilli() {
+		return &resourcePaused{Until: time.UnixMilli(until)}
+	}
 	s, err := readBudget(dir)
 	if err != nil {
 		return fmt.Errorf("AX resource protection unavailable: %w", err)
@@ -74,7 +100,7 @@ func (s *resourceBudget) add(now time.Time, cpu time.Duration) bool {
 	if b.Second != second {
 		*b = cpuBucket{Second: second}
 	}
-	b.CPU += int64(max(cpu, 0))
+	b.CPU += int64(min(max(cpu, 0), resourceWindow))
 	var total int64
 	for _, bucket := range s.Buckets {
 		if bucket.Second > second-10 && bucket.Second <= second {
@@ -90,43 +116,92 @@ func (s *resourceBudget) add(now time.Time, cpu time.Duration) bool {
 	return false
 }
 
-func reportCPU(dir string, now time.Time, cpu time.Duration) (bool, error) {
-	f, err := privateFile(filepath.Join(dir, "resource-budget.lock"), syscall.O_CREAT|syscall.O_RDWR)
-	if err != nil {
-		return false, err
+type resourceMonitor struct {
+	mu         sync.Mutex
+	budget     resourceBudget
+	now        func() time.Time
+	save       func(int64) error
+	readFailed atomic.Bool
+}
+
+func (m *resourceMonitor) pausedUntil() int64 {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.budget.PausedUntil
+}
+
+func (m *resourceMonitor) pauseError() *rpcError {
+	if until := m.pausedUntil(); until > m.now().UnixMilli() {
+		pause := (&resourcePaused{Until: time.UnixMilli(until)}).Error()
+		return &rpcError{Code: resourcePausedCode, Message: pause, Data: object{"paused_until_ms": until}}
 	}
-	defer f.Close()
-	// Never wait behind a stalled helper. The caller keeps unsent CPU for its
-	// next sample, instead of blocking messaging or silently losing the sample.
-	if err = syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
-		if errors.Is(err, syscall.EWOULDBLOCK) || errors.Is(err, syscall.EAGAIN) {
-			// Atomic replacement makes cooldown reads safe without the writer
-			// lock. Keep the contention error so the caller retains unsent CPU.
-			s, readErr := readBudget(dir)
-			if readErr != nil {
-				return false, readErr
-			}
-			return s.PausedUntil > now.UnixMilli(), err
+	if m.readFailed.Load() {
+		return &rpcError{Code: -32000, Message: "AX messaging paused because its CPU cooldown file could not be read"}
+	}
+	return nil
+}
+
+func (m *resourceMonitor) observeCooldown(until int64) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if until > m.budget.PausedUntil {
+		m.budget = resourceBudget{Started: until / 1000, PausedUntil: until}
+	}
+}
+
+func (m *resourceMonitor) report(cpu time.Duration) int64 {
+	m.mu.Lock()
+	now := m.now()
+	before := m.budget.PausedUntil
+	if cpu > 0 {
+		m.budget.add(now, cpu)
+	}
+	until := m.budget.PausedUntil
+	m.mu.Unlock()
+	if until > before && m.save != nil {
+		go m.saveCooldown(until)
+	}
+	return until
+}
+
+func (m *resourceMonitor) saveCooldown(until int64) {
+	warned := false
+	for _, delay := range []time.Duration{0, time.Second, 5 * time.Second} {
+		if delay != 0 {
+			time.Sleep(delay)
 		}
-		return false, err
+		if err := m.save(until); err != nil {
+			if !warned {
+				fmt.Fprintln(os.Stderr, "AX could not persist the CPU cooldown (active in memory):", err)
+				warned = true
+			}
+			continue
+		}
+		return
 	}
-	s, err := readBudget(dir)
+}
+
+// Share the cooldown with restarts and older helpers. Ordinary samples never
+// change this file. The legacy writer lock prevents overwriting a newer pause.
+func writeResourceCooldown(dir string, until int64) error {
+	lock, err := lockFile(filepath.Join(dir, "resource-budget.lock"))
 	if err != nil {
-		return false, err
+		return err
 	}
-	if s.PausedUntil > now.UnixMilli() {
-		return true, nil
+	defer lock.Close()
+	s, err := readBudget(dir)
+	if err != nil || s.PausedUntil >= until {
+		return err
 	}
-	paused := s.add(now, cpu)
 	path := filepath.Join(dir, "resource-budget.json")
 	tmp := path + "." + randomID("")
 	out, err := privateFile(tmp, syscall.O_CREAT|syscall.O_EXCL|syscall.O_WRONLY)
 	if err != nil {
-		return false, err
+		return err
 	}
 	defer os.Remove(tmp)
-	err = json.NewEncoder(out).Encode(s)
-	if err == nil && paused {
+	err = json.NewEncoder(out).Encode(resourceBudget{Started: until / 1000, PausedUntil: until})
+	if err == nil {
 		err = out.Sync()
 	}
 	closeErr := out.Close()
@@ -136,7 +211,33 @@ func reportCPU(dir string, now time.Time, cpu time.Duration) (bool, error) {
 	if err == nil {
 		err = os.Rename(tmp, path)
 	}
-	return paused, err
+	return err
+}
+
+func reportCPU(dir string, cpu time.Duration) (int64, error) {
+	const timeout = 150 * time.Millisecond
+	deadline := time.Now().Add(timeout)
+	conn, err := net.DialTimeout("unix", socketPath(dir), timeout)
+	if err != nil {
+		return 0, err
+	}
+	defer conn.Close()
+	if err = conn.SetDeadline(deadline); err != nil {
+		return 0, err
+	}
+	if err = writeFrame(conn, packet{ID: raw(1), Method: resourceReportMethod, Params: raw(int64(cpu))}); err != nil {
+		return 0, err
+	}
+	reply, err := readFrame(conn)
+	if err != nil {
+		return 0, err
+	}
+	if reply.Error != nil {
+		return 0, reply.Error
+	}
+	var until int64
+	err = json.Unmarshal(reply.Result, &until)
+	return until, err
 }
 
 func processCPU() (time.Duration, error) {
@@ -147,20 +248,39 @@ func processCPU() (time.Duration, error) {
 	return time.Duration(r.Utime.Nano() + r.Stime.Nano()), nil
 }
 
-// pause only touches messaging. hardStop is supplied only by standalone serve
-// and bridge commands, never a launcher that owns a native harness/backend.
+// pause only touches messaging. Hard stops never signal a parent or child.
 func watchResources(ctx context.Context, dir string, pause func(), hardStop func()) func() {
+	delay := resourcePeriod
+	var retryAt time.Time
+	return watchCPU(ctx, dir, pause, hardStop, true, func(now time.Time, cpu time.Duration) int64 {
+		if now.Before(retryAt) {
+			return 0
+		}
+		until, err := reportCPU(dir, cpu)
+		if err != nil {
+			retryAt = now.Add(delay)
+			delay = min(delay*2, 10*time.Second)
+		} else {
+			delay = resourcePeriod
+		}
+		return until
+	})
+}
+
+func watchCPU(ctx context.Context, dir string, pause, hardStop func(), localFallback bool, report func(time.Time, time.Duration) int64) func() {
 	ctx, stop := context.WithCancel(ctx)
 	go func() {
 		t := time.NewTicker(resourcePeriod)
 		defer t.Stop()
-		watchResourceSamples(ctx, dir, pause, hardStop, t.C, processCPU)
+		watchResourceSamples(ctx, dir, pause, hardStop, t.C, processCPU, localFallback, report)
 	}()
 	return stop
 }
 
-func watchResourceSamples(ctx context.Context, dir string, pause func(), hardStop func(), ticks <-chan time.Time, readCPU func() (time.Duration, error)) {
-	var reported, previous time.Duration
+func watchResourceSamples(ctx context.Context, dir string, pause, hardStop func(), ticks <-chan time.Time, readCPU func() (time.Duration, error), localFallback bool, report func(time.Time, time.Duration) int64) {
+	var previous time.Duration
+	var local resourceBudget
+	var until int64
 	wasPaused, warned := false, false
 	hotSamples := 0
 	for {
@@ -169,43 +289,42 @@ func watchResourceSamples(ctx context.Context, dir string, pause func(), hardSto
 			return
 		case now := <-ticks:
 			cpu, err := readCPU()
-			if err == nil {
-				var paused bool
-				paused, err = reportCPU(dir, now, cpu-reported)
-				if err == nil {
-					reported = cpu
-				}
-				if err == nil || errors.Is(err, syscall.EWOULDBLOCK) || errors.Is(err, syscall.EAGAIN) {
-					if paused && wasPaused && cpu-previous >= resourcePeriod/2 {
-						hotSamples++
-					} else {
-						hotSamples = 0
-					}
-					if paused {
-						pause()
-						if !warned {
-							fmt.Fprintln(os.Stderr, resourcePause(dir, now))
-							warned = true
-						}
-						// Require sustained CPU after pausing, not a transient burst.
-						// Never signal a parent or process group.
-						if hotSamples >= 2 && hardStop != nil {
-							hardStop()
-						}
-					} else {
-						warned = false
-					}
-					wasPaused = paused
-				}
+			if err != nil {
+				continue
 			}
+			delta := max(cpu-previous, 0)
 			previous = cpu
-			if err != nil && !errors.Is(err, syscall.EWOULDBLOCK) && !errors.Is(err, syscall.EAGAIN) {
+			s, readErr := readBudget(dir)
+			// Never resend a sample whose shared receipt was lost. Keep the
+			// local window across failed reports and subsequent recovery.
+			until = max(until, s.PausedUntil, report(now, delta))
+			if localFallback && until <= now.UnixMilli() {
+				local.add(now, delta)
+				until = max(until, local.PausedUntil)
+			}
+			paused := until > now.UnixMilli()
+			if paused && wasPaused && delta >= resourcePeriod/2 {
+				hotSamples++
+			} else {
+				hotSamples = 0
+			}
+			if paused {
+				rememberCooldown(dir, until)
+			}
+			if paused || readErr != nil {
 				pause()
 				if !warned {
-					fmt.Fprintln(os.Stderr, "AX resource protection unavailable:", err)
-					warned = true
+					if paused {
+						fmt.Fprintln(os.Stderr, (&resourcePaused{Until: time.UnixMilli(until)}).Error())
+					} else {
+						fmt.Fprintln(os.Stderr, "AX could not read the CPU cooldown:", readErr)
+					}
+				}
+				if hotSamples >= 2 && hardStop != nil {
+					hardStop()
 				}
 			}
+			wasPaused, warned = paused, paused || readErr != nil
 		}
 	}
 }
@@ -214,5 +333,8 @@ func resourceStatus(dir string) string {
 	if err := resourcePause(dir, time.Now()); err != nil {
 		return err.Error()
 	}
-	return "CPU protection: shared helper budget, 50% of one CPU over 10s; 60s cooldown. OS CPU quota: not configured."
+	if until, _ := reportCPU(dir, 0); until > time.Now().UnixMilli() {
+		return (&resourcePaused{Until: time.UnixMilli(until)}).Error()
+	}
+	return "CPU protection: shared helper budget, 50% of one CPU over 10s, 60s cooldown. OS CPU quota: not configured."
 }

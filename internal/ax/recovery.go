@@ -55,7 +55,10 @@ func (b *bridge) toolCall(ctx context.Context, meta json.RawMessage, method stri
 		if err == nil {
 			err = c.callContext(attemptCtx, method, args, out)
 			var transport *transportError
-			if err != nil {
+			var paused *resourcePaused
+			if errors.As(err, &paused) {
+				rememberCooldown(b.dir, paused.Until.UnixMilli())
+			} else if err != nil {
 				// Broker errors may include a commit failure; conservatively retain
 				// uncertainty rather than assert that a sent write did not queue.
 				submitted = submitted || !errors.As(err, &transport) || transport.submitted

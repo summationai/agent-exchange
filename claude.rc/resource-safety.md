@@ -6,11 +6,13 @@ AX treats messaging as optional. A resource pause must preserve the native codin
 
 New broker, bridge, hook, and inbox processes share CPU accounting inside their private `AX_HOME`. Long-lived helpers sample their own user and system CPU every two seconds; hooks report when they finish. Accounting uses ten one-second buckets. After an initial ten-second observation period, five CPU seconds in the rolling window starts a sixty-second messaging cooldown. A reporting gap longer than ten seconds starts a fresh observation period.
 
-The budget file has a fixed-size record and is replaced atomically. A nonblocking file lock coordinates writers. Long-lived helpers carry an unsent sample forward when another writer holds the lock, while still reading and honoring an existing cooldown; a short-lived hook's final report is best effort. There is no process-wide scan or registry of PIDs to signal.
+Helpers report CPU time over the private broker socket. The broker aggregates samples in memory independently of mailbox work. Each long-lived helper also tracks its own CPU in case the broker is unavailable. Failed reports back off to a ten-second retry interval. A short-lived hook's final report is best effort.
+
+Only a cooldown writes `resource-budget.json`. If that write fails, the broker keeps the cooldown in memory, logs the error once, and retries with backoff. A successful write also protects new helpers across broker restarts.
 
 During cooldown:
 
-- The broker shuts down, preserving SQLite mail and receipts.
+- The broker suspends mailbox work and continues answering watchdog reports.
 - Bridges close the broker connection, keep their MCP interface available, and return a clear paused status for tool calls. They wait before attempting to reconnect or start a broker.
 - Native lifecycle hooks return without interfering with a permission prompt or tool operation.
 - The inbox exits through its normal terminal cleanup.

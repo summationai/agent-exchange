@@ -10,6 +10,8 @@ import (
 	"time"
 )
 
+const peerReconnectGrace = 30 * time.Second
+
 func (b *broker) messagePeer(q interface{ QueryRow(string, ...any) *sql.Row }, id string) (*peer, error) {
 	if p := b.peers[id]; p != nil {
 		return p, nil
@@ -62,7 +64,7 @@ func (b *broker) savedTarget(target string) (*peer, error) {
 
 // The native session's lock, not a bridge heartbeat, proves its lifetime. Use
 // the broker's existing timer with a bounded scan; never add a per-agent poller.
-func (b *broker) reapSessions(now time.Time) {
+func (b *broker) reapSessions(now time.Time, reconnecting bool) {
 	if now.Sub(b.lastReap) < 5*time.Second {
 		return
 	}
@@ -72,11 +74,11 @@ func (b *broker) reapSessions(now time.Time) {
 		if p.Remote != nil {
 			continue
 		}
-		b.reapSession(p, now)
+		b.reapSession(p, now, reconnecting)
 	}
 }
 
-func (b *broker) reapSession(p *peer, now time.Time) {
+func (b *broker) reapSession(p *peer, now time.Time, reconnecting bool) {
 	path, err := namedSessionPath(filepath.Join(b.dir, "sessions"), p.Name)
 	if err != nil {
 		return // Ambiguous or unreadable state is not proof of exit.
@@ -89,11 +91,11 @@ func (b *broker) reapSession(p *peer, now time.Time) {
 		}
 	} else if !os.IsNotExist(err) {
 		return
-	} else if p.conn != nil && now.Sub(p.seen) <= 15*time.Second {
+	} else if reconnecting || (p.conn != nil && now.Sub(p.seen) <= 15*time.Second) {
 		return // Legacy or externally enrolled bridges may have no launcher lock.
 	}
 	// A pane reservation or legacy bridge gets a short startup/reconnect window.
-	if (p.State == "starting" || os.IsNotExist(err)) && now.Sub(p.enrolled) < 30*time.Second {
+	if (p.State == "starting" || os.IsNotExist(err)) && now.Sub(p.enrolled) < peerReconnectGrace {
 		return
 	}
 	before := p.Agent

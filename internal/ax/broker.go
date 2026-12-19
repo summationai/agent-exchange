@@ -229,7 +229,7 @@ func openBroker(dir string) (*broker, error) {
 	if e != nil {
 		return fail(e)
 	}
-	b.reapSessions(time.Now())
+	b.reapSessions(time.Now(), false)
 	return b, nil
 }
 
@@ -294,12 +294,9 @@ func serve(ctx context.Context, dir string, hardStop func()) error {
 				if resources.pauseError() != nil {
 					reapAfter = now.Add(peerReconnectGrace)
 				} else {
-					// Retain the reconnect window that peers previously got
-					// from a broker restart, even after a delayed timer tick.
 					cooldownEnd := time.UnixMilli(resources.pausedUntil())
-					if !now.Before(reapAfter) && now.Sub(cooldownEnd) >= peerReconnectGrace {
-						b.reapSessions(now)
-					}
+					reconnecting := now.Before(reapAfter) || now.Sub(cooldownEnd) < peerReconnectGrace
+					b.reapSessions(now, reconnecting)
 					b.cleanup(now)
 					b.dispatch()
 				}

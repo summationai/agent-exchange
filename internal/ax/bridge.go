@@ -232,7 +232,12 @@ func (b *bridge) connectLoop() {
 			continue
 		}
 		if e := ensureBroker(b.dir); e != nil {
-			fmt.Fprintln(os.Stderr, "AX:", e)
+			var paused *resourcePaused
+			if errors.As(e, &paused) {
+				rememberCooldown(b.dir, paused.Until.UnixMilli())
+			} else {
+				fmt.Fprintln(os.Stderr, "AX:", e)
+			}
 			continue
 		}
 		c, e := dial(socketPath(b.dir))

@@ -1,20 +1,10 @@
-# Agent Exchange 0.9.0
+# Agent Exchange 0.9.1
 
-## Antigravity CLI
+## CPU watchdog
 
-Run `AX_ALLOW_BYPASS=1 ax agy -n helper` to connect a new Antigravity session. AX saves delivery consent for that name and preserves Antigravity's native permission settings. Run `ax agy -n helper` again to resume the same conversation.
+AX now aggregates CPU samples in the broker’s memory. The shared resource budget file is written only to persist a cooldown, eliminating continuous filesystem churn from routine sampling.
 
-Antigravity checks queued messages on user turns. A message that arrives while idle waits for the next turn. Request and reply were verified with Antigravity CLI 1.5.17 on macOS, including after resume. See [Antigravity setup and delivery limits](https://useax.dev/docs/harnesses#antigravity-cli).
-
-## Message previews
-
-Claude Code and Pi channel messages start with the sender, a short excerpt, and the local send time.
-
-```text
-Received from web · "PR is ready" · 14:32
-```
-
-Send, reply, follow-up, and resend receipts show the recipient in the same format. `Sent to api` confirms submission to AX. The receipt reports the observed delivery stage.
+The running broker still enforces cooldowns when the disk is full. It logs the persistence failure once and backs off before retrying.
 
 ## Install and update
 
@@ -22,4 +12,4 @@ Send, reply, follow-up, and resend receipts show the recipient in the same forma
 curl -fsSL https://useax.dev/install.sh | sh
 ```
 
-Restart the AX broker and relaunch named sessions to load the new adapter and previews. This release keeps the same mailbox schema. Follow the [running-session update guide](https://useax.dev/docs/installation#updating-running-sessions).
+Restart the AX broker and relaunch named sessions to load the new watchdog. Saved conversations and mail are preserved. Follow the [running-session update guide](https://useax.dev/docs/installation#updating-running-sessions).

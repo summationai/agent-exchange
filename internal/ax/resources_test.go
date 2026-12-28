@@ -22,13 +22,15 @@ func TestWatchdogPausesBeforeStoppingOnlyTheHotHelper(t *testing.T) {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		watchResourceSamples(ctx, dir, func() { pauses <- struct{}{} }, func() { stops <- struct{}{} }, ticks, func() (time.Duration, error) { return <-cpu, nil })
+		watchResourceSamples(ctx, dir, func() { pauses <- struct{}{} }, func() { stops <- struct{}{} }, ticks, func() (time.Duration, error) { return <-cpu, nil }, true, func(time.Time, time.Duration) int64 { return 0 })
 	}()
 	start := time.Unix(1000, 0)
 	feed := func(second int, usage time.Duration) {
 		ticks <- start.Add(time.Duration(second) * time.Second)
 		cpu <- usage
 	}
+	// A broker response without a shared cooldown must still allow the
+	// helper to pause from its locally accumulated CPU window.
 	for second := 0; second <= 10; second++ {
 		feed(second, time.Duration(second+1)*600*time.Millisecond)
 	}
@@ -73,18 +75,13 @@ func TestWatchdogPausesBeforeStoppingOnlyTheHotHelper(t *testing.T) {
 	}
 }
 
-func TestWatchdogHonorsCooldownDespiteBusyAccountingLock(t *testing.T) {
+func TestWatchdogHonorsCooldownWithoutBroker(t *testing.T) {
 	dir := testDir(t)
 	start := time.Unix(1000, 0)
 	state := resourceBudget{Started: start.Unix(), PausedUntil: start.Add(resourceCooldown).UnixMilli()}
 	if err := os.WriteFile(filepath.Join(dir, "resource-budget.json"), raw(state), 0600); err != nil {
 		t.Fatal(err)
 	}
-	lock, err := lockFile(filepath.Join(dir, "resource-budget.lock"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer lock.Close()
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	ticks := make(chan time.Time, 1)
@@ -93,12 +90,12 @@ func TestWatchdogHonorsCooldownDespiteBusyAccountingLock(t *testing.T) {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		watchResourceSamples(ctx, dir, func() { pauses <- struct{}{} }, nil, ticks, func() (time.Duration, error) { return time.Second, nil })
+		watchResourceSamples(ctx, dir, func() { pauses <- struct{}{} }, nil, ticks, func() (time.Duration, error) { return time.Second, nil }, true, func(time.Time, time.Duration) int64 { return 0 })
 	}()
 	select {
 	case <-pauses:
 	case <-time.After(time.Second):
-		t.Fatal("held accounting lock hid an existing cooldown")
+		t.Fatal("an unavailable broker hid an existing cooldown")
 	}
 	cancel()
 	select {
@@ -108,47 +105,64 @@ func TestWatchdogHonorsCooldownDespiteBusyAccountingLock(t *testing.T) {
 	}
 }
 
-func TestWatchdogRetainsCPUAcrossAccountingContention(t *testing.T) {
-	dir := testDir(t)
-	lock, err := lockFile(filepath.Join(dir, "resource-budget.lock"))
-	if err != nil {
-		t.Fatal(err)
+func TestResourceMonitorKeepsCooldownWhenDiskIsFull(t *testing.T) {
+	attempts := make(chan int64, 3)
+	start := time.Now().Truncate(time.Second)
+	now := start
+	m := resourceMonitor{now: func() time.Time { return now }, save: func(until int64) error {
+		attempts <- until
+		return syscall.ENOSPC
+	}}
+	for i := 0; i <= 10; i++ {
+		now = start.Add(time.Duration(i) * time.Second)
+		// Both reporters are below the per-process limit.
+		m.report(300 * time.Millisecond)
+		m.report(300 * time.Millisecond)
 	}
-	defer lock.Close()
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	ticks := make(chan time.Time)
-	cpu := make(chan time.Duration)
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		watchResourceSamples(ctx, dir, func() {}, nil, ticks, func() (time.Duration, error) { return <-cpu, nil })
-	}()
-	start := time.Unix(1000, 0)
-	ticks <- start
-	cpu <- 500 * time.Millisecond
-	// The next tick cannot be read until the contended report has finished.
-	ticks <- start.Add(resourcePeriod)
-	lock.Close()
-	cpu <- time.Second
-	ticks <- start.Add(2 * resourcePeriod)
-	state, err := readBudget(dir)
-	cpu <- time.Second
-	cancel()
+	want := start.Add(10*time.Second + resourceCooldown).UnixMilli()
 	select {
-	case <-done:
+	case got := <-attempts:
+		if got != want {
+			t.Fatalf("persisted %d, want %d", got, want)
+		}
 	case <-time.After(time.Second):
-		t.Fatal("watchdog ignored cancellation")
+		t.Fatal("cooldown was not offered for persistence")
 	}
-	if err != nil {
-		t.Fatal(err)
+	now = start.Add(12 * time.Second)
+	if got := m.report(time.Second); got != want {
+		t.Fatalf("disk-full error lost the shared cooldown: %d", got)
 	}
-	var total int64
-	for _, bucket := range state.Buckets {
-		total += bucket.CPU
+}
+
+func TestResourceReportSocketDoesNotTouchBudgetFiles(t *testing.T) {
+	dir := startTestServer(t)
+	for i := 0; i < 32; i++ {
+		until, err := reportCPU(dir, time.Millisecond)
+		if err != nil || until != 0 {
+			t.Fatalf("ordinary report: until=%d err=%v", until, err)
+		}
 	}
-	if total != int64(time.Second) {
-		t.Fatalf("CPU from contended report lost or counted twice: %s", time.Duration(total))
+	for _, name := range []string{"resource-budget.json", "resource-budget.lock"} {
+		if _, err := os.Stat(filepath.Join(dir, name)); !os.IsNotExist(err) {
+			t.Fatalf("ordinary reports touched %s: %v", name, err)
+		}
+	}
+}
+
+func TestResourceReportsHaveCapacityAtMailboxConnectionLimit(t *testing.T) {
+	dir := startTestServer(t)
+	for i := 0; i < brokerConnectionLimit; i++ {
+		client, err := dial(socketPath(dir))
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(client.close)
+		if err := client.call("ax.ping", object{}, nil); err != nil {
+			t.Fatalf("mailbox connection %d: %v", i, err)
+		}
+	}
+	if _, err := reportCPU(dir, time.Millisecond); err != nil {
+		t.Fatalf("full mailbox connection pool blocked CPU reporting: %v", err)
 	}
 }
 
@@ -196,11 +210,8 @@ func TestResourceCooldownSurvivesProcessRestart(t *testing.T) {
 		os.Exit(0)
 	}
 	dir := testDir(t)
-	start := time.Now().Add(-11 * time.Second)
-	for second := 0; second <= 11; second++ {
-		if _, err := reportCPU(dir, start.Add(time.Duration(second)*time.Second), 600*time.Millisecond); err != nil {
-			t.Fatal(err)
-		}
+	if err := writeResourceCooldown(dir, time.Now().Add(resourceCooldown).UnixMilli()); err != nil {
+		t.Fatal(err)
 	}
 	cmd := exec.Command(os.Args[0], "-test.run=^TestResourceCooldownSurvivesProcessRestart$")
 	cmd.Env = append(os.Environ(), "AX_TEST_RESOURCE_CHILD="+dir)
@@ -216,7 +227,7 @@ func TestResourceCooldownSurvivesProcessRestart(t *testing.T) {
 	}
 }
 
-func TestBudgetContentionDoesNotBlockMessaging(t *testing.T) {
+func TestCooldownPersistenceDoesNotWaitOnLegacyWriter(t *testing.T) {
 	dir := testDir(t)
 	lock, err := lockFile(filepath.Join(dir, "resource-budget.lock"))
 	if err != nil {
@@ -224,14 +235,14 @@ func TestBudgetContentionDoesNotBlockMessaging(t *testing.T) {
 	}
 	defer lock.Close()
 	done := make(chan error, 1)
-	go func() { _, err := reportCPU(dir, time.Now(), time.Second); done <- err }()
+	go func() { done <- writeResourceCooldown(dir, time.Now().Add(resourceCooldown).UnixMilli()) }()
 	select {
 	case err := <-done:
-		if !errors.Is(err, syscall.EWOULDBLOCK) && !errors.Is(err, syscall.EAGAIN) {
-			t.Fatal(err)
+		if err == nil {
+			t.Fatal("overwrote the legacy writer")
 		}
 	case <-time.After(time.Second):
-		t.Fatal("resource monitor waited on a held lock")
+		t.Fatal("cooldown persistence waited behind a held lock")
 	}
 }
 

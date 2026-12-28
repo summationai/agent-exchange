@@ -33,12 +33,12 @@ func TestSessionExitPreservesDisconnectedOwnerAndResume(t *testing.T) {
 	s, c, _ := endpoint(t, b, "api", testMesh)
 	lock, path := savedOwner(t, dir, s)
 	b.disconnect(c)
-	b.reapSessions(time.Now().Add(time.Minute))
+	b.reapSessions(time.Now().Add(time.Minute), false)
 	if len(b.list()) != 1 {
 		t.Fatal("bridge disconnect retired a running harness")
 	}
 	lock.Close()
-	b.reapSessions(time.Now().Add(2 * time.Minute))
+	b.reapSessions(time.Now().Add(2*time.Minute), false)
 	if len(b.list()) != 0 || len(b.peers) != 0 {
 		t.Fatal("exited session retained in discovery or active map")
 	}
@@ -65,6 +65,25 @@ func TestSessionExitPreservesDisconnectedOwnerAndResume(t *testing.T) {
 	}
 }
 
+func TestSessionExitReapsReleasedLockDuringReconnectGrace(t *testing.T) {
+	b, dir := localBroker(t)
+	ended, _, _ := endpoint(t, b, "ended", testMesh)
+	lock, _ := savedOwner(t, dir, ended)
+	lock.Close()
+	legacy, conn, _ := endpoint(t, b, "legacy", testMesh)
+	b.disconnect(conn)
+
+	now := time.Now().Add(time.Minute)
+	b.reapSessions(now, true)
+	if b.peers[ended.ID] != nil || b.peers[legacy.ID] == nil {
+		t.Fatal("reconnect grace should keep the lockless peer and reap the exited session")
+	}
+	b.reapSessions(now.Add(peerReconnectGrace), false)
+	if b.peers[legacy.ID] != nil {
+		t.Fatal("expired reconnect grace retained a disconnected lockless peer")
+	}
+}
+
 func TestSessionExitRestartAndArchiveCapacity(t *testing.T) {
 	b, dir := localBroker(t)
 	alive, _, _ := endpoint(t, b, "alive", testMesh)
@@ -84,7 +103,7 @@ func TestSessionExitRestartAndArchiveCapacity(t *testing.T) {
 	for i := 0; i < 260; i++ {
 		s := Session{ID: randomID("agt_"), Secret: strings.Repeat("s", 64), Name: fmt.Sprintf("failed%d", i), Host: "codex", Mesh: testMesh}
 		request(t, b, &serverConn{}, "ax.enroll", s)
-		b.reapSession(b.peers[s.ID], time.Now().Add(time.Minute))
+		b.reapSession(b.peers[s.ID], time.Now().Add(time.Minute), false)
 	}
 	if len(b.peers) != 1 {
 		t.Fatalf("archived records occupy active slots: %d", len(b.peers))
@@ -109,7 +128,7 @@ func TestSessionExitRetainsMailRepliesAndIdempotency(t *testing.T) {
 	task := request(t, b, from, "ax.send", args).(Message)
 	b.disconnect(from)
 	owner.Close()
-	b.reapSession(b.peers[sender.ID], time.Now())
+	b.reapSession(b.peers[sender.ID], time.Now(), false)
 	// Mail already sent must still reach its recipient after the sender exits.
 	offered := make(chan packet, 1)
 	go func() { p, _ := readFrame(wire); offered <- p }()
@@ -179,7 +198,7 @@ func TestSessionExitExpiresMailWithoutResurrectingRecipient(t *testing.T) {
 	lock, _ := savedOwner(t, dir, recipient)
 	b.disconnect(to)
 	lock.Close()
-	b.reapSession(b.peers[recipient.ID], time.Now())
+	b.reapSession(b.peers[recipient.ID], time.Now(), false)
 	args := object{"target": "api", "text": "time sensitive", "client_message_id": "expiring", "ttl_seconds": 1}
 	sent := request(t, b, from, "ax.send", args).(Message)
 	b.cleanup(time.Now().Add(2 * time.Second))
@@ -213,7 +232,7 @@ func TestSessionExitWaitsForNativeLockThenReapsCrash(t *testing.T) {
 	}
 	t.Cleanup(func() { cmd.Process.Kill(); cmd.Wait() })
 	lock.Close() // Simulate losing the launcher while its native child survives.
-	b.reapSession(b.peers[s.ID], time.Now())
+	b.reapSession(b.peers[s.ID], time.Now(), false)
 	if b.peers[s.ID] == nil {
 		t.Fatal("launcher exit retired its surviving native child")
 	}
@@ -221,7 +240,7 @@ func TestSessionExitWaitsForNativeLockThenReapsCrash(t *testing.T) {
 		t.Fatal(err)
 	}
 	cmd.Wait()
-	b.reapSession(b.peers[s.ID], time.Now())
+	b.reapSession(b.peers[s.ID], time.Now(), false)
 	if b.peers[s.ID] != nil {
 		t.Fatal("native crash retained active registration")
 	}

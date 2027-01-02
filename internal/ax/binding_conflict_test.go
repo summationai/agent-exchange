@@ -41,10 +41,13 @@ func TestResumeBindingConflictIsDurableAndActionable(t *testing.T) {
 			if conflict == nil || !strings.Contains(conflict.Error(), original) || !strings.Contains(conflict.Error(), selected) || !strings.Contains(conflict.Error(), "unused AX name") {
 				t.Fatalf("missing recovery detail: %v", conflict)
 			}
-			// Late hooks from either conversation cannot erase this launch's conflict.
+			// Late hooks from either conversation cannot erase this launch's
+			// conflict. Claude reports the error only when it first records it.
 			for _, id := range []string{original, selected} {
-				if hook(id, "SessionStart") == nil || hook(id, "Stop") == nil {
-					t.Fatal("late hook cleared conflict")
+				for _, event := range []string{"SessionStart", "UserPromptSubmit", "PreToolUse", "PermissionRequest", "PostToolUse", "Stop"} {
+					if err := hook(id, event); (err != nil) != (host != "claude") {
+						t.Fatalf("unexpected %s hook result: %v", event, err)
+					}
 				}
 			}
 			after, err := loadSession(file)

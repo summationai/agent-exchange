@@ -417,6 +417,11 @@ func Hook(dir, file string, in io.Reader, launch ...string) error {
 		return errors.New("AX hook belongs to an earlier launch")
 	}
 	if s.BindingError != "" {
+		// Claude surfaces the hook error in its TUI. The hook that recorded the
+		// conflict already reported it; subsequent hooks must stay inert.
+		if s.Host == "claude" {
+			return nil
+		}
 		return errors.New(s.BindingError)
 	}
 	bind := input.Event == "SessionStart" || s.Host == "agy" && input.Event == "AgyBusy"

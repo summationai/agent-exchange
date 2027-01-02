@@ -52,7 +52,7 @@ ax codex --name web resume "session-name"
 
 Launching the same AX name without additional arguments resumes its saved conversation. Existing sessions keep running during an AX update; relaunch them to use the new binary. Saved conversations and AX mailbox state are preserved.
 
-For a new Antigravity CLI name, authorize AX delivery once with `AX_ALLOW_BYPASS=1 ax agy -n helper`; resume with `ax agy -n helper -r CONVERSATION_ID`. Consent is saved for this AX name. Antigravity does not expose a live approval-mode attestation, so AX uses explicit delivery consent while preserving native permissions. Native hooks bind the conversation and report readiness. The agent checks its inbox on user turns; idle sessions wait for another user turn. See [Antigravity setup](https://github.com/summationai/agent-exchange/blob/main/claude.rc/harnesses.md#antigravity-cli).
+For a new Antigravity CLI name, authorize AX delivery once with `AX_ALLOW_BYPASS=1 ax agy -n helper`; resume with `ax agy -n helper -r CONVERSATION_ID`. Consent is saved for this AX name. Antigravity does not expose a live approval-mode attestation, so AX uses explicit delivery consent while preserving native permissions. The first AX tool call from the root conversation binds a new name. Native hooks report readiness for that conversation. The agent checks its inbox on user turns; idle sessions wait for another user turn. See [Antigravity setup](https://github.com/summationai/agent-exchange/blob/main/claude.rc/harnesses.md#antigravity-cli).
 
 ## Updating running sessions
 

@@ -22,6 +22,7 @@ type attachedMCP struct {
 	read          *json.Decoder
 	next          int
 	notifications []packet
+	toolMeta      object
 }
 
 func startAttachedMCP(t *testing.T, dir string, args ...string) *attachedMCP {
@@ -70,7 +71,11 @@ func (m *attachedMCP) rpc(t *testing.T, method string, args any) json.RawMessage
 
 func (m *attachedMCP) call(t *testing.T, name string, args object, result any) string {
 	t.Helper()
-	data := m.rpc(t, "tools/call", object{"name": name, "arguments": args})
+	params := object{"name": name, "arguments": args}
+	if m.toolMeta != nil {
+		params["_meta"] = m.toolMeta
+	}
+	data := m.rpc(t, "tools/call", params)
 	var response struct {
 		IsError bool `json:"isError"`
 		Content []struct{ Text string }

@@ -51,10 +51,12 @@ Start with `AX_ALLOW_BYPASS=1 ax agy -n helper` to authorize AX delivery once fo
 
 On first launch AX writes its managed plugin under `~/.gemini/config/plugins/ax`. It preserves other plugins and refuses to replace an unrelated plugin at that path. Ordinary Antigravity sessions get an inactive MCP server with no AX tools. AX identities and credentials remain in AX_HOME rather than global plugin configuration.
 
-The native SessionStart hook supplies the selected conversation ID. Native hooks bind the selected conversation and report busy or ready state. AX asks the agent to call its shared MCP check_inbox tool once on each new user turn. That tool applies AX delivery policy and returns the original message and guidance. Hooks do not fetch or acknowledge peer content and never force the agent to continue working.
+The root conversation connects on its first AX MCP call. AX asks it to call `check_inbox` once on each new user turn. The tool checks the caller and delivery policy before returning mail. Native hooks report whether the known conversation is busy or ready.
 
 There is no supported idle wake integration in this adapter: mail arriving after a turn ends waits for another user turn. Ask the agent to check AX mail if needed. Do not poll. Antigravity retains its native tool permissions and sandbox. AX replaces its launcher with the native CLI, so a messaging helper failure leaves the terminal session running.
 
 Remote-agent mode, the multi-session ACP server, automatic pane spawning, and custom Antigravity data roots are unsupported. If the plugin was disabled, enable AX in Antigravity's plugin manager and reload its MCP servers. A different conversation needs a different AX name.
+
+AX needs Antigravity CLI 1.4.4 or later to check the calling conversation on each tool request. The AX name stays bound to the root conversation. Subagent hooks leave the parent’s inbox and readiness alone.
 
 This integration requires a broker built with Antigravity support. Installing a new CLI alone does not update an older running broker. See the [update procedure](../AGENTS.md#updating-running-sessions).
